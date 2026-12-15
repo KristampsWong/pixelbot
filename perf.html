@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>PixelBot 性能测试</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #f3d6ae; overscroll-behavior: none; }
+    body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; touch-action: none;
+      font-family: -apple-system, system-ui, sans-serif; }
+    canvas { display: block; touch-action: none; }
+    #hud { position: fixed; left: calc(10px + env(safe-area-inset-left)); top: calc(10px + env(safe-area-inset-top));
+      background: rgba(40, 24, 12, 0.78); color: #fff; padding: 10px 12px; border-radius: 12px;
+      font: 13px/1.45 ui-monospace, Menlo, monospace; white-space: pre; pointer-events: none; }
+    #hud .big { font-size: 26px; font-weight: 700; }
+    #bar { position: fixed; left: 0; right: 0; bottom: calc(12px + env(safe-area-inset-bottom));
+      display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; padding: 0 12px; }
+    #bar button { font: 600 16px -apple-system, system-ui, sans-serif; border: 0; border-radius: 12px;
+      padding: 12px 16px; background: #fff8ee; color: #4a2f1b; box-shadow: 0 3px 0 #d9b98f; touch-action: manipulation; }
+    #bar button.on { background: #4a90e2; color: #fff; box-shadow: 0 3px 0 #2f6db5; }
+    #bar button:active { transform: translateY(2px); box-shadow: 0 1px 0 #d9b98f; }
+    #back { position: fixed; right: calc(10px + env(safe-area-inset-right)); top: calc(10px + env(safe-area-inset-top));
+      font: 600 15px -apple-system, system-ui, sans-serif; background: #fff8ee; color: #4a2f1b; padding: 10px 14px;
+      border-radius: 12px; text-decoration: none; box-shadow: 0 3px 0 #d9b98f; }
+  </style>
+</head>
+<body>
+  <div id="hud">加载中…</div>
+  <a id="back" href="./index.html">返回</a>
+  <div id="bar"></div>
+  <script type="module" src="/src/perf.ts"></script>
+</body>
+</html>

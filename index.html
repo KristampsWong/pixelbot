@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="PixelBot" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="/icons/icon-180.png" />
+  <meta name="theme-color" content="#f4dcb8" />
+  <title>PixelBot</title>
+  <style>
+    body { margin: 0; font-family: -apple-system, system-ui, sans-serif; background: #f6e3c8; color: #4a2f1b; }
+    main { max-width: 640px; margin: 0 auto; padding: 48px 24px; }
+    h1 { font-size: 34px; margin: 0 0 8px; }
+    p { line-height: 1.6; }
+    a.card { display: block; background: #fff8ee; border-radius: 16px; padding: 20px 24px; margin: 16px 0;
+      text-decoration: none; color: inherit; box-shadow: 0 3px 0 #e2c9a6; }
+    a.card b { font-size: 20px; display: block; margin-bottom: 4px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>PixelBot</h1>
+    <a class="card" href="./game.html" style="background:#ef7d4e;color:#fff;box-shadow:0 3px 0 #c25a30"><b>Play</b>Tap tiles to send robots and take the pixel picture apart, block by block.</a>
+    <p>Developer test pages:</p>
+    <a class="card" href="./perf.html"><b>3D performance test</b>A block board and robots following the real pathfinding rules. FPS is shown in the top-left corner.</a>
+    <a class="card" href="./samples.html"><b>Level picture samples</b>Emoji converted to pixel art, background variants, and how many source pictures are available.</a>
+    <p style="font-size:13px;opacity:.6">Pictures are pixelated from <a href="https://github.com/jdecked/twemoji" style="color:inherit">Twemoji</a> (CC-BY 4.0).</p>
+  </main>
+  <script type="module">
+    if ('serviceWorker' in navigator && import.meta.env.PROD) navigator.serviceWorker.register('./sw.js');
+  </script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+{
+  "name": "PixelBot",
+  "short_name": "PixelBot",
+  "start_url": "./game.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f4dcb8",
+  "theme_color": "#f4dcb8",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
