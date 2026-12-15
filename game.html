@@ -50,16 +50,19 @@
       display: flex; justify-content: center; gap: 12px; position: relative; }
     .col { flex: 1; max-width: 150px; display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
     .tile { position: relative; border-radius: 18px; display: flex; align-items: center; justify-content: center;
-      font-weight: 800; box-shadow: inset 0 -6px 0 rgba(0, 0, 0, .16), inset 0 3px 0 rgba(255, 255, 255, .3), 0 4px 0 rgba(74, 47, 27, .28); }
+      font-weight: 800; box-shadow: inset 0 -6px 0 rgba(0, 0, 0, .16), inset 0 3px 0 rgba(255, 255, 255, .3), 0 4px 0 rgba(74, 47, 27, .28);
+      /* 牌四周一圈描边：浅色牌（和托盘底色很接近）也能看出边界，不会糊成一片 */
+      outline: 2px solid rgba(74, 47, 27, .28); outline-offset: -2px; }
     .tile.front { height: clamp(64px, 10vh, 104px); font-size: clamp(28px, 4.6vh, 44px); }
     .tile.front::after { content: ""; position: absolute; left: 10px; top: 10px; width: 8px; height: 8px; border-radius: 2px;
       background: currentColor; opacity: .35; box-shadow: 11px 0 0 currentColor, 0 11px 0 currentColor; }
-    .tile.back { height: clamp(32px, 4.6vh, 46px); font-size: clamp(16px, 2.4vh, 22px); opacity: .5; transform: scale(.9);
+    .tile.back { height: clamp(32px, 4.6vh, 46px); font-size: clamp(16px, 2.4vh, 22px); transform: scale(.9);
       box-shadow: inset 0 -4px 0 rgba(0, 0, 0, .16); }
-    .tile.back.b2 { opacity: .28; transform: scale(.8); }
+    .tile.back.b2 { transform: scale(.8); }
     .tile.empty { background: rgba(74, 47, 27, .08); box-shadow: inset 0 2px 6px rgba(74, 47, 27, .15); }
     .tile.empty::after { display: none; }
-    .tile.front.off { filter: saturate(.35) brightness(.92); }
+    /* 暂时点不了（槽位满等）：压平、略微变淡，但保留原色，仍看得出是什么颜色 */
+    .tile.front.off { opacity: .86; box-shadow: inset 0 -6px 0 rgba(0, 0, 0, .16), inset 0 3px 0 rgba(255, 255, 255, .3); }
     .tile.front.press { transform: translateY(3px) scale(.97); }
     .tile.enter { animation: enter .22s ease-out; }
     @keyframes enter { from { transform: translateY(26px) scale(.9); opacity: .4; } }
@@ -71,8 +74,16 @@
     /* 绑定牌：角上的链子标记 + 相邻两张之间的链条 */
     .tile .badge { position: absolute; right: 8px; top: 6px; font-size: 18px; line-height: 1; filter: drop-shadow(0 1px 0 rgba(0,0,0,.25)); }
     .tile.back .badge { right: 6px; top: 3px; font-size: 11px; }
-    .tile.front.locked { filter: saturate(.25) brightness(.85); }
+    /* 绑定牌锁住：压平（不加滤镜，保留原色），用锁图标和下方提示说明状态 */
+    .tile.front.locked { box-shadow: inset 0 -6px 0 rgba(0, 0, 0, .16), inset 0 3px 0 rgba(255, 255, 255, .3); }
     .tile.front.locked .badge::after { content: "🔒"; position: absolute; right: -4px; top: 14px; font-size: 13px; }
+    /* 另一张绑定牌还压在很远的下面（看不到）：指出它在左边还是右边、还压着几张 */
+    .tile .link-hint { position: absolute; bottom: 7px; display: inline-flex; align-items: center; gap: 1px;
+      font-size: 14px; font-weight: 800; line-height: 1; color: #fff; background: rgba(74, 47, 27, .82);
+      padding: 3px 7px; border-radius: 999px; box-shadow: 0 2px 0 rgba(0, 0, 0, .18); }
+    .tile .link-hint.right { right: 7px; }
+    .tile .link-hint.left { left: 7px; }
+    .tile .link-hint .arw { font-size: 15px; }
     .link-bar { position: absolute; height: 12px; margin-top: -6px; border-radius: 6px; pointer-events: none; z-index: 2;
       background: repeating-linear-gradient(90deg, #9aa4b0 0 9px, #e6ebf0 9px 11px, #6f7a86 11px 14px);
       box-shadow: 0 2px 0 rgba(74, 47, 27, .3), inset 0 2px 0 rgba(255,255,255,.4); }

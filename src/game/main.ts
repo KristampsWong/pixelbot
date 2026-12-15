@@ -135,8 +135,20 @@ function renderTray(enterCols: number[] = []) {
           b.textContent = '🔗';
           t.appendChild(b);
         }
-        // 绑定牌的另一张还没排到最前面：锁住
-        if (k === 0 && tile.link !== undefined && !game!.pickGroup(c)) t.classList.add('locked');
+        // 绑定牌的另一张还没排到最前面：锁住；若它还压在很远的下面，标出方向和距离
+        if (k === 0 && tile.link !== undefined && !game!.pickGroup(c)) {
+          t.classList.add('locked');
+          const p = findLinkPartner(c);
+          if (p && p.depth >= COLS_SHOWN) {
+            const right = p.col > c;
+            const hint = document.createElement('span');
+            hint.className = `link-hint ${right ? 'right' : 'left'}`;
+            hint.innerHTML = right
+              ? `${p.depth}<span class="arw">→</span>`
+              : `<span class="arw">←</span>${p.depth}`;
+            t.appendChild(hint);
+          }
+        }
       } else t.classList.add('empty');
       if (k === 0 && enterCols.includes(c) && tile) t.classList.add(tile.hidden ? 'reveal' : 'enter');
       el.appendChild(t);
@@ -180,6 +192,23 @@ function placeLinkBars() {
       trayEl.appendChild(bar);
     }
   }
+}
+
+/** 锁住的绑定牌：它的另一张在相邻哪一列、还压着几张（depth）。两张绑定牌永远在相邻列。 */
+function findLinkPartner(c: number): { col: number; depth: number } | null {
+  if (!game) return null;
+  const cols = game.columns();
+  const col = cols[c];
+  if (!col || !col.length) return null;
+  const link = col[0].link;
+  if (link === undefined) return null;
+  for (const o of [c - 1, c + 1]) {
+    const oc = cols[o];
+    if (!oc) continue;
+    const depth = oc.findIndex((t) => t.link === link);
+    if (depth >= 0) return { col: o, depth };
+  }
+  return null;
 }
 
 /** 能点：引擎允许，并且画面上的空槽位够（上一张牌的数字减到 0 才空出来；绑定牌要 2 个） */
