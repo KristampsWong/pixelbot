@@ -113,7 +113,8 @@ export class Crew {
   /** 换关 / 撤销 / 重来：清掉所有机器人，画面按引擎状态重建（引擎这时一定已经结算完、没有在路上的） */
   reset(game: Game) {
     this.game = game;
-    for (const b of this.bots) { b.mode = M.Off; b.carry = false; b.claim = null; b.waitCell = -1; }
+    // b.color 是"上次染的颜色下标"缓存；换关后调色板变了，同一个下标可能是另一种颜色，必须重新染
+    for (const b of this.bots) { b.mode = M.Off; b.carry = false; b.claim = null; b.waitCell = -1; b.color = -1; }
     this.used = 0;
     const n = game.w * game.h;
     this.vis = new Uint8Array(n);

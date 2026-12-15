@@ -137,18 +137,19 @@ export class Stage {
     this.palette = palette.map((c) => new THREE.Color(c));
 
     if (sizeChanged) {
-      if (this.cubeMesh) { this.scene.remove(this.cubeMesh); this.cubeMesh.dispose(); }
+      // 换尺寸：旧网格的几何体 / 材质都要释放，否则每换一关显存就漏一点（iPad 上久玩会被系统回收 WebGL）
+      if (this.cubeMesh) { this.scene.remove(this.cubeMesh); disposeMesh(this.cubeMesh); }
       const cubeGeo = new RoundedBoxGeometry(0.94, 0.42, 0.94, 2, 0.09);
       this.cubeMesh = new THREE.InstancedMesh(cubeGeo, new THREE.MeshLambertMaterial(), w * h);
       this.cubeMesh.frustumCulled = false;
       this.scene.add(this.cubeMesh);
 
-      if (this.frame) { this.scene.remove(this.frame); this.frame.geometry.dispose(); }
+      if (this.frame) { this.scene.remove(this.frame); disposeMesh(this.frame); }
       this.frame = new THREE.Mesh(new RoundedBoxGeometry(w + 1.6, 0.2, h + 1.6, 2, 0.4), new THREE.MeshLambertMaterial({ color: '#fbefdc' }));
       this.frame.position.set(0, -0.1, -h / 2);
       this.scene.add(this.frame);
       // 底边入口：一条浅色的门槛
-      if (this.edge) { this.scene.remove(this.edge); this.edge.geometry.dispose(); }
+      if (this.edge) { this.scene.remove(this.edge); disposeMesh(this.edge); }
       this.edge = new THREE.Mesh(new THREE.BoxGeometry(w + 0.4, 0.06, 0.18), new THREE.MeshLambertMaterial({ color: '#e7c69a' }));
       this.edge.position.set(0, 0.02, 0.62);
       this.scene.add(this.edge);
@@ -256,6 +257,12 @@ export class Stage {
   }
 
   render() { this.renderer.render(this.scene, this.camera); }
+}
+
+function disposeMesh(m: THREE.Mesh) {
+  m.geometry.dispose();
+  for (const mat of Array.isArray(m.material) ? m.material : [m.material]) mat.dispose();
+  if (m instanceof THREE.InstancedMesh) m.dispose();
 }
 
 function paint(g: THREE.BufferGeometry, hex: string) {

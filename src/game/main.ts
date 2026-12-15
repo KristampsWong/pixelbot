@@ -269,12 +269,20 @@ function tapColumn(c: number) {
   }
   // 逻辑瞬间算完（和求解器完全一致），机器人再按顺序把这些拆除演出来。绑定牌两张一起走
   const placed = game.pickAll(c);
-  for (const p of placed) {
-    const slot = crew.bindSlot(p.slot, p.tile.color, FLY_TIME);
-    const from = colFront[p.col];
-    if (from) launchFlyer(from, p.tile, slot);
+  try {
+    for (const p of placed) {
+      const slot = crew.bindSlot(p.slot, p.tile.color, FLY_TIME);
+      const from = colFront[p.col];
+      if (from) launchFlyer(from, p.tile, slot);
+    }
+    crew.enqueue(game.settleClaims());
+  } catch (err) {
+    // 引擎和画面对不上了：退回点之前（pickAll 已经存了快照），按引擎状态重建，不留半截状态
+    reportError(err);
+    game.undo();
+    rebuild();
+    return false;
   }
-  crew.enqueue(game.settleClaims());
   renderTray(placed.map((p) => p.col));
   updateUndo();
   return true;
@@ -284,7 +292,7 @@ trayEl.addEventListener('pointerdown', (e) => {
   const col = tile?.parentElement?.dataset.col;
   if (!tile || col == null) return;
   e.preventDefault();
-  tapColumn(Number(col));
+  safely(() => tapColumn(Number(col)));
 });
 
 // ---------------------------------------------------------------- 顶栏
@@ -297,16 +305,37 @@ function updateUndo() {
   const ok = !!game && game.canUndo();
   if (ok !== undoState) { undoState = ok; undoBtn.disabled = !ok; }
 }
-undoBtn.addEventListener('click', () => doUndo());
-$('restart').addEventListener('click', () => doRestart());
-speedBtn.addEventListener('click', () => {
+/**
+ * 按钮：手指抬起（pointerup）就触发，不等浏览器合成的 click。
+ * iPad Safari 玩久了偶尔会不再给按钮合成 click（牌区用 pointerdown，所以牌还能点、按钮却"失灵"），
+ * 这里两条路都接，同一次按下只执行一次；click 留给键盘 / 辅助功能。
+ */
+function onTap(el: HTMLElement, run: () => void) {
+  let downId = -1, lastRun = -1e9;
+  el.addEventListener('pointerdown', (e) => { downId = e.pointerId; });
+  el.addEventListener('pointercancel', () => { downId = -1; });
+  el.addEventListener('pointerup', (e) => {
+    if (e.pointerId !== downId) return;
+    downId = -1;
+    if ((el as HTMLButtonElement).disabled) return;
+    lastRun = performance.now();
+    safely(run);
+  });
+  el.addEventListener('click', () => {
+    if (performance.now() - lastRun < 700) return; // 刚刚 pointerup 已经执行过
+    safely(run);
+  });
+}
+onTap(undoBtn, () => doUndo());
+onTap($('restart'), () => doRestart());
+onTap(speedBtn, () => {
   speed = speed === 1 ? 2 : 1;
   crew.speed = speed;
   speedBtn.textContent = `${speed}x`;
   speedBtn.classList.toggle('on', speed === 2);
 });
-$('levels').addEventListener('click', () => openPicker());
-$('pickerClose').addEventListener('click', () => { pickerEl.hidden = true; });
+onTap($('levels'), () => openPicker());
+onTap($('pickerClose'), () => { pickerEl.hidden = true; });
 pickerEl.addEventListener('pointerdown', (e) => { if (e.target === pickerEl) pickerEl.hidden = true; });
 
 function openPicker() {
@@ -318,7 +347,7 @@ function openPicker() {
     b.textContent = String(n);
     if (n === levelNo) b.className = 'cur';
     else if (n < progress.maxUnlocked) b.className = 'done';
-    b.addEventListener('click', () => { pickerEl.hidden = true; loadLevel(n); });
+    onTap(b, () => { pickerEl.hidden = true; loadLevel(n); });
     frag.appendChild(b);
   }
   gridEl.appendChild(frag);
@@ -337,7 +366,7 @@ function showOverlay(title: string, text: string, actions: { label: string; prim
     const b = document.createElement('button');
     b.className = `btn${a.primary ? ' primary' : ''}`;
     b.textContent = a.label;
-    b.addEventListener('click', () => a.run());
+    onTap(b, () => a.run());
     box.appendChild(b);
   }
   overlayEl.hidden = false;
@@ -384,12 +413,12 @@ function rebuild() {
 function doUndo() {
   if (!game || !game.canUndo()) return;
   game.undo();
-  rebuild();
+  try { rebuild(); } catch (err) { reportError(err); loadLevel(levelNo); }
 }
+/** 重来：直接按关卡数据新建一局（不依赖当前局的任何状态，当前局坏了也能救回来） */
 function doRestart() {
-  if (!game) return;
-  game.restart();
-  rebuild();
+  if (!levels.length) return;
+  loadLevel(levelNo);
 }
 
 function loadLevel(n: number) {
@@ -449,13 +478,61 @@ function draw() {
   stage.render();
 }
 let last = performance.now();
+let frameErrors = 0;
 function frame(now: number) {
-  const dt = Math.min((now - last) / 1000, 1 / 20);
-  last = now;
-  step(dt);
-  draw();
+  // 先排下一帧：这一帧哪怕出错，循环也不会停（以前一次异常就让画面永远定住，按钮看起来全都失灵）
   requestAnimationFrame(frame);
+  const dt = Math.max(0, Math.min((now - last) / 1000, 1 / 20));
+  last = now;
+  try {
+    step(dt);
+    draw();
+    frameErrors = 0;
+  } catch (err) {
+    reportError(err);
+    // 连续出错：按引擎状态重建画面，自救
+    if (++frameErrors >= 3 && game) { frameErrors = 0; try { rebuild(); } catch (e2) { reportError(e2); } }
+  }
 }
+
+// ---------------------------------------------------------------- 出错 / 显卡被回收
+const errEl = $('err');
+let lastErrAt = 0;
+/** 出错时在屏幕上留一条提示（iPad 上看不到控制台），并记到控制台 */
+function reportError(err: unknown) {
+  console.error(err);
+  const now = performance.now();
+  if (now - lastErrAt < 2000) return;
+  lastErrAt = now;
+  const msg = err instanceof Error ? err.message : String(err);
+  errEl.querySelector('span')!.textContent = `Something went wrong: ${msg}`;
+  errEl.hidden = false;
+}
+function safely(run: () => unknown) {
+  try { run(); } catch (err) { reportError(err); }
+}
+onTap(errEl.querySelector('button')!, () => location.reload());
+onTap(errEl.querySelector('.x') as HTMLElement, () => { errEl.hidden = true; });
+window.addEventListener('error', (e) => reportError(e.error ?? e.message));
+window.addEventListener('unhandledrejection', (e) => reportError(e.reason));
+
+// iPad 久玩 / 切到后台时系统可能回收 WebGL：画面会定住。three.js 会在恢复时自己重新上传数据；
+// 一直没恢复就提示重新载入（进度存在本地，会回到这一关）
+let glLostTimer = 0;
+stage.renderer.domElement.addEventListener('webglcontextlost', (e) => {
+  e.preventDefault();
+  console.warn('WebGL context lost');
+  clearTimeout(glLostTimer);
+  glLostTimer = window.setTimeout(() => {
+    errEl.querySelector('span')!.textContent = 'The graphics were reset by the browser.';
+    errEl.hidden = false;
+  }, 2500);
+});
+stage.renderer.domElement.addEventListener('webglcontextrestored', () => {
+  // 方块 / 机器人的实例数据都在 CPU 内存里，three.js 恢复时会整份重新上传，不用手动重建
+  clearTimeout(glLostTimer);
+  console.warn('WebGL context restored');
+});
 
 function resize() {
   const r = stageEl.getBoundingClientRect();

@@ -120,6 +120,13 @@
     #msg { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 18px; z-index: 12;
       pointer-events: none; text-align: center; padding: 24px; white-space: pre-line; }
 
+    /* 出错提示：底部居中一条小横幅，可以重新载入或关掉 */
+    #err { position: fixed; left: 50%; bottom: calc(16px + var(--safe-b)); transform: translateX(-50%); z-index: 13;
+      display: flex; align-items: center; gap: 10px; max-width: min(560px, calc(100% - 32px)); padding: 10px 10px 10px 16px;
+      background: #4a2f1b; color: #fff; border-radius: 16px; box-shadow: 0 6px 20px rgba(0, 0, 0, .3); font-size: 14px; }
+    #err span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    #err .btn { color: var(--ink); padding: 8px 12px; font-size: 14px; }
+
     /* 横屏 / 桌面：牌区放到右边 */
     @media (min-aspect-ratio: 6/5) {
       #app { grid-template-columns: minmax(0, 1fr) clamp(300px, 34vw, 440px); grid-template-rows: auto minmax(0, 1fr); }
@@ -155,6 +162,7 @@
       <div id="grid"></div>
     </div>
   </div>
+  <div id="err" hidden><span></span><button class="btn">Reload</button><button class="btn x" aria-label="Dismiss">✕</button></div>
   <div id="msg">Loading…</div>
   <script type="module" src="/src/game/main.ts"></script>
 </body>
