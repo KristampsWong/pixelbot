@@ -285,9 +285,8 @@ function openPicker() {
   const frag = document.createDocumentFragment();
   for (let n = 1; n <= levels.length; n++) {
     const b = document.createElement('button');
-    const locked = n > progress.maxUnlocked;
-    b.textContent = locked ? '🔒' : String(n);
-    b.disabled = locked;
+    // 测试期：所有关都可直接选（不锁未解锁的关）。正式版可改回 locked = n > progress.maxUnlocked
+    b.textContent = String(n);
     if (n === levelNo) b.className = 'cur';
     else if (n < progress.maxUnlocked) b.className = 'done';
     b.addEventListener('click', () => { pickerEl.hidden = true; loadLevel(n); });
