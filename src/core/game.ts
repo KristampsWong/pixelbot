@@ -1,9 +1,9 @@
-// 规则引擎（接口约定）。子代理 A 负责实现函数体；签名和语义不要改，界面和求解器都依赖它。
+// 游戏界面与求解器共用同一套规则。
 // 纯逻辑：不碰 DOM / three.js，不管动画时间。界面负责"什么时候"调用 claim / pickup。
 //
 // 规则：
-// - 画板 w×h，第 h-1 行是底边，机器人只能从底边下方进入，在画板里只能走已经空掉的格子（上下左右四连通）。
-// - 一个有颜色的方块"露出来"= 它在底边那一行，或者它上下左右有一个空格子能从底边走到。
+// - 画板 w×h，第 h-1 行是底边，机器人可以从左、右、下三边进入，在画板里只能走已经空掉的格子（上下左右四连通）。
+// - 一个有颜色的方块"露出来"= 它贴着入口边，或者它上下左右有一个空格子能从入口走到。
 // - 牌区有若干列，只能点每列最前面那张。点了之后放进第一个空槽位。
 // - 槽位上的牌派机器人去拆同色的、露出来的方块，每派一个（claim）数量减 1。数量减到 0 时槽位立刻空出来，
 //   已经派出去的机器人照常完成。
@@ -15,6 +15,15 @@ import type { LevelData, Tile } from './types.ts';
 import { decodeCells } from './level.ts';
 
 export type Status = 'playing' | 'won' | 'lost';
+export type EntrySide = 'bottom' | 'left' | 'right';
+
+export function entrySide(cell: number, w: number, h: number): EntrySide | null {
+  if (cell >= (h - 1) * w) return 'bottom';
+  const x = cell % w;
+  if (x === 0) return 'left';
+  if (x === w - 1) return 'right';
+  return null;
+}
 
 export interface SlotState {
   color: number;
@@ -27,27 +36,28 @@ export interface Claim {
   slot: number; // 哪个槽位派的
   color: number;
   cell: number; // 要拆的方块（格子下标）
-  /** 站在哪个格子上拆它；-1 = 站在画板外、底边下方（目标方块在底边那一行时） */
+  /** 站在哪个格子上拆它；-1 = 站在入口边外直接拆 */
   stand: number;
-  /** 进入画板的那一列（0..w-1）：机器人先走到这一列的底边下方 */
+  /** 入口格所在列（0..w-1） */
   entryX: number;
-  /** 从底边入口格到站立格（含两端）的格子序列；stand = -1 时为空数组。回程把它倒过来走 */
+  entrySide: EntrySide;
+  /** 从入口格到站立格（含两端）的格子序列；stand = -1 时为空数组。回程把它倒过来走 */
   path: number[];
 }
 
 // ---------------------------------------------------------------------------------------------
 // 实现说明
-// - 代价单位：走一格 = 40，入口列偏离 hintX = 7 × |2x - 2·hintX|（即 0.35 × 列差 × 40）。用整数避免浮点平局抖动。
+// - 每格路径代价为 40。侧边入口还计入从底部沿画板外侧走的距离，横向偏移按 0.35 倍计算。
 // - 默认 hintX（画板中间）的"代价场"D[i]（空格子 i 从最便宜的入口走过来的代价，走不到 = Infinity）一直增量维护：
 //   pickup 时从新空出来的格子做一次单源松弛（只会变小），整局开销很小。所以默认 hintX 的 claim 只需要
 //   扫一遍这种颜色"露出、未认领"的块（每种颜色一个列表），取 (代价, 格子下标) 最小的。settle 也走这条路。
-// - 传了别的 hintX 的 claim：现场做一次多源最短路（入口按代价排序 + FIFO 队列两路归并），
-//   弹出第一个挨着目标的格子就停。最坏 O(w×h)。平局按固定顺序打破，结果确定。
-// - seen[i] = 有色格子 i 已经露出（在底边那一行，或挨着可达的空格子）；露出只增不减。
+// - 传了别的 hintX 的 claim 时，临时重算代价场。
+// - seen[i] = 有色格子 i 已经露出（在入口边上，或挨着可达的空格子）；露出只增不减。
 // - 撤销快照按"结算后"保存：存快照时已认领的块直接当成空格子。
 // ---------------------------------------------------------------------------------------------
 
 const STEP = 40; // 走一格的代价
+const ENTRY_X_COST = STEP * 0.35;
 const INF = Infinity;
 
 interface Snapshot {
@@ -56,39 +66,9 @@ interface Snapshot {
   slots: (SlotState | null)[];
 }
 
-// 非默认 hintX 的 claim 搜索用的临时缓冲区（模块级共享：JS 单线程、claim 不会重入）
-let scratchN = 0;
-let sMark = new Int32Array(0); // 本轮 tentative 代价有效的标记
-let sDone = new Int32Array(0); // 本轮已出队定型的标记
-let sDist = new Float64Array(0);
-let sPar = new Int32Array(0);
-let sQNode = new Int32Array(0);
-let sQCost = new Float64Array(0);
-let sOrder = new Int32Array(0);
-let sStamp = 0;
-let sFoundStand = -1; // _search 找到的站立格
-let sFoundEntry = -1; // _search 找到的入口列（站在画板外时）
-function ensureScratch(n: number, w: number) {
-  if (n > scratchN || w > sOrder.length) {
-    const m = Math.max(n, scratchN);
-    scratchN = m;
-    sMark = new Int32Array(m);
-    sDone = new Int32Array(m);
-    sDist = new Float64Array(m);
-    sPar = new Int32Array(m);
-    sQNode = new Int32Array(2 * m + 4);
-    sQCost = new Float64Array(2 * m + 4);
-    sOrder = new Int32Array(Math.max(w, sOrder.length));
-    sStamp = 0;
-  }
-  if (++sStamp >= 0x7fffffff) {
-    sMark.fill(0);
-    sDone.fill(0);
-    sStamp = 1;
-  }
-}
-// 增量松弛用的队列（同样模块级共享）
+// 多源最短路和增量松弛共用队列；JS 单线程，搜索不会重入。
 let relaxQ = new Int32Array(0);
+let queued = new Uint8Array(0);
 
 const KEY_ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_';
 
@@ -106,7 +86,7 @@ export class Game {
   private _reserved!: Uint8Array;
   private _seen!: Uint8Array; // 有色且已露出（不管有没有被认领）
   private _D!: Float64Array; // 默认 hintX 下的代价场（只对可达的空格子有限）
-  private _off!: Float64Array; // 默认 hintX 下每个入口列的代价（长度 w）
+  private _off!: Float64Array; // 默认 hintX 下各格的入场代价（非入口为 Infinity）
   private _exp!: number[][]; // 每种颜色：露出且未认领的格子
   private _expPos!: Int32Array; // 格子在 _exp[颜色] 里的位置，-1 = 不在
   private _cols!: Tile[][];
@@ -121,9 +101,7 @@ export class Game {
     this.h = level.h;
     this.palette = level.palette;
     this.recordUndo = true;
-    const off = new Float64Array(level.w);
-    for (let x = 0; x < level.w; x++) off[x] = 7 * Math.abs(2 * x - (level.w - 1));
-    this._off = off;
+    this._off = this._entryCosts((this.w - 1) / 2);
     this._init();
   }
 
@@ -150,42 +128,62 @@ export class Game {
 
   /** 从 _cells / _reserved 重新算代价场、露出状态、剩余块数 */
   private _rebuild() {
-    const { w, h } = this;
-    const n = w * h;
-    const cells = this._cells, D = this._D;
+    const cells = this._cells;
     this._seen.fill(0);
     this._expPos.fill(-1);
     for (const e of this._exp) e.length = 0;
-    D.fill(INF);
-    let remaining = 0;
-    for (let i = 0; i < n; i++) if (cells[i] >= 0) remaining++;
-    this._remaining = remaining;
-    // 多源最短路：入口代价不是 STEP 的整数倍，所以用标号修正（SPFA，环形队列）。只在开局 / 撤销时跑
-    if (relaxQ.length < n + 1) relaxQ = new Int32Array(n + 1);
+    this._remaining = 0;
+    this._fillDistances(this._D, this._off);
+    for (let i = 0; i < cells.length; i++) {
+      if (cells[i] >= 0) {
+        this._remaining++;
+        if (this._off[i] !== INF) this._markSeen(i);
+      } else if (this._D[i] !== INF) this._seeAround(i);
+    }
+  }
+
+  private _entryCosts(hint: number): Float64Array {
+    const { w, h } = this;
+    const costs = new Float64Array(w * h).fill(INF);
+    for (let i = 0; i < costs.length; i++) {
+      if (entrySide(i, w, h)) costs[i] = (h - 1 - Math.floor(i / w)) * STEP + ENTRY_X_COST * Math.abs(i % w - hint);
+    }
+    return costs;
+  }
+
+  /** 多源最短路：从左、右、下三边的空格出发。 */
+  private _fillDistances(D: Float64Array, off: Float64Array) {
+    const w = this.w, cells = this._cells, n = cells.length;
+    if (relaxQ.length < n + 1) {
+      relaxQ = new Int32Array(n + 1);
+      queued = new Uint8Array(n);
+    }
     const q = relaxQ, cap = n + 1;
-    const inQ = new Uint8Array(n);
-    const off = this._off;
-    const base = (h - 1) * w;
     let head = 0, tail = 0;
-    for (let x = 0; x < w; x++) {
-      const b = base + x;
-      if (cells[b] < 0) { D[b] = off[x] + STEP; q[tail++] = b; inQ[b] = 1; }
+    D.fill(INF);
+    for (let i = 0; i < n; i++) {
+      if (cells[i] < 0 && off[i] !== INF) {
+        D[i] = off[i] + STEP;
+        q[tail++] = i;
+        queued[i] = 1;
+      }
     }
     while (head !== tail) {
       const i = q[head];
-      head = head + 1 === cap ? 0 : head + 1;
-      inQ[i] = 0;
+      head = (head + 1) % cap;
+      queued[i] = 0;
       const x = i % w, nd = D[i] + STEP;
       for (let k = 0; k < 4; k++) {
-        const j = k === 0 ? (i >= w ? i - w : -1) : k === 1 ? (x > 0 ? i - 1 : -1) : k === 2 ? (x < w - 1 ? i + 1 : -1) : (i + w < n ? i + w : -1);
-        if (j < 0 || cells[j] >= 0 || nd >= D[j]) continue;
+        const j = k === 0 ? i - w : k === 1 ? (x > 0 ? i - 1 : -1) : k === 2 ? (x < w - 1 ? i + 1 : -1) : i + w;
+        if (j < 0 || j >= n || cells[j] >= 0 || nd >= D[j]) continue;
         D[j] = nd;
-        if (!inQ[j]) { inQ[j] = 1; q[tail] = j; tail = tail + 1 === cap ? 0 : tail + 1; }
+        if (!queued[j]) {
+          q[tail] = j;
+          tail = (tail + 1) % cap;
+          queued[j] = 1;
+        }
       }
     }
-    // 露出：底边那一行的块 + 挨着可达空格子的块
-    for (let x = 0; x < w; x++) if (cells[base + x] >= 0) this._markSeen(base + x);
-    for (let i = 0; i < n; i++) if (D[i] !== INF) this._seeAround(i);
   }
 
   private _markSeen(i: number) {
@@ -211,11 +209,10 @@ export class Game {
 
   /** 格子 cell 刚空出来（它一定可达）：算它的代价，再向外松弛（代价只会变小），顺便标记新露出的块 */
   private _open(cell: number) {
-    const { w, h } = this;
-    const n = w * h;
+    const w = this.w, n = this._cells.length;
     const D = this._D, cells = this._cells;
     const x0 = cell % w;
-    let d = cell >= (h - 1) * w ? this._off[x0] + STEP : INF;
+    let d = this._off[cell] + STEP;
     if (cell >= w && D[cell - w] + STEP < d) d = D[cell - w] + STEP;
     if (x0 > 0 && D[cell - 1] + STEP < d) d = D[cell - 1] + STEP;
     if (x0 < w - 1 && D[cell + 1] + STEP < d) d = D[cell + 1] + STEP;
@@ -317,92 +314,68 @@ export class Game {
   }
 
   /**
-   * 给这个槽位认领一个露出来的同色方块。没有可认领的返回 null。
-   * 选法：在露出来的同色方块里，选"走进去的格子数 + |入口列 - hintX| × 0.35"最小的；hintX 默认画板中间。
-   * 结果是确定的（同样的状态、同样的 hintX → 同样的结果），求解器依赖这一点。
-   * 平局：默认 hintX 时取格子下标最小的；站立格 / 路径按邻居顺序 上、左、右、下 取第一个。
+   * 认领路程代价最低的同色方块。hintX 默认是画板中间。
+   * 同代价的目标取下标较小的，回溯路径按上、左、右、下的顺序选择。
    */
   claim(slot: number, hintX?: number): Claim | null {
     const s = this._slots[slot];
     if (!s || this._exp[s.color].length === 0) return null;
-    const color = s.color;
-    const { w, h } = this;
-    const def = (w - 1) / 2;
-    const hint = hintX === undefined || !Number.isFinite(hintX) ? def : hintX;
-    let cell: number, stand: number, entryX: number;
+    const w = this.w, center = (w - 1) / 2;
+    let D = this._D, off = this._off;
+    if (hintX !== undefined && Number.isFinite(hintX) && hintX !== center) {
+      // 画板外的 hint 偏移对所有入口增加同一个常数。
+      off = this._entryCosts(Math.max(0, Math.min(w - 1, hintX)));
+      D = new Float64Array(this._cells.length);
+      this._fillDistances(D, off);
+    }
+    const cell = this._pickTarget(s.color, D, off);
+    let stand = -1;
+    for (const next of this._neighbors(cell)) {
+      if (D[next] < (stand < 0 ? off[cell] : D[stand])) stand = next;
+    }
     const path: number[] = [];
-    if (hint === def) {
-      cell = this._pickDefault(color);
-      if (cell < 0) return null;
-      stand = this._standFor(cell);
-      if (stand < 0) entryX = cell % w;
-      else {
-        // 沿代价场往下走回入口
-        const D = this._D, cells = this._cells, base = (h - 1) * w, n = w * h;
-        let cur = stand;
-        for (;;) {
-          path.push(cur);
-          const x = cur % w, want = D[cur] - STEP;
-          if (cur >= base && D[cur] === this._off[x] + STEP) break;
-          if (cur >= w && cells[cur - w] < 0 && D[cur - w] === want) cur -= w;
-          else if (x > 0 && cells[cur - 1] < 0 && D[cur - 1] === want) cur -= 1;
-          else if (x < w - 1 && cells[cur + 1] < 0 && D[cur + 1] === want) cur += 1;
-          else if (cur + w < n && cells[cur + w] < 0 && D[cur + w] === want) cur += w;
-          else throw new Error('代价场不一致');
-        }
-        path.reverse();
-        entryX = path[0] % w;
+    let entry = cell;
+    for (let cur = stand; cur >= 0;) {
+      path.push(cur);
+      if (this._sameCost(D[cur], off[cur] + STEP)) {
+        entry = cur;
+        break;
       }
-    } else {
-      cell = this._search(color, hint);
-      if (cell < 0) return null;
-      stand = sFoundStand;
-      if (stand < 0) entryX = sFoundEntry;
-      else {
-        for (let i = stand; i >= 0; i = sPar[i]) path.push(i);
-        path.reverse();
-        entryX = path[0] % w;
-      }
+      const prev = cur;
+      cur = this._neighbors(prev).find((i) => this._sameCost(D[i] + STEP, D[prev])) ?? -1;
+      if (cur < 0) throw new Error('代价场不一致');
     }
+    path.reverse();
     this._reserve(slot, cell);
-    return { slot, color, cell, stand, entryX, path };
+    return { slot, color: s.color, cell, stand, entryX: entry % w, entrySide: entrySide(entry, w, this.h)!, path };
   }
 
-  /** 默认 hintX：这种颜色露出的块里代价最小的（平局取下标小的） */
-  private _pickDefault(color: number): number {
-    const list = this._exp[color];
-    const { w } = this;
-    const D = this._D, off = this._off;
-    const n = this._cells.length, base = n - w;
+  private _sameCost(a: number, b: number): boolean {
+    return Math.abs(a - b) < 1e-8;
+  }
+
+  private _neighbors(cell: number): number[] {
+    const w = this.w, x = cell % w;
+    // 越界下标取到的 D 是 undefined，不参与代价比较。
+    return [cell - w, x > 0 ? cell - 1 : -1, x < w - 1 ? cell + 1 : -1, cell + w];
+  }
+
+  /** 直接从边缘拆和经由空格绕行，取较低代价。 */
+  private _pickTarget(color: number, D = this._D, off = this._off): number {
+    const w = this.w;
     let best = -1, bestCost = INF;
-    for (let k = 0; k < list.length; k++) {
-      const t = list[k];
+    for (const t of this._exp[color]) {
       const x = t % w;
-      let c: number;
-      if (t >= base) c = off[x];
-      else {
-        c = t >= w ? D[t - w] : INF;
-        if (x > 0 && D[t - 1] < c) c = D[t - 1];
-        if (x < w - 1 && D[t + 1] < c) c = D[t + 1];
-        if (D[t + w] < c) c = D[t + w];
+      let cost = off[t];
+      if (D[t - w] < cost) cost = D[t - w];
+      if (x > 0 && D[t - 1] < cost) cost = D[t - 1];
+      if (x < w - 1 && D[t + 1] < cost) cost = D[t + 1];
+      if (D[t + w] < cost) cost = D[t + w];
+      if (cost < bestCost || (cost === bestCost && t < best)) {
+        bestCost = cost;
+        best = t;
       }
-      if (c < bestCost || (c === bestCost && t < best)) { bestCost = c; best = t; }
     }
-    return best;
-  }
-
-  /** 默认 hintX：目标块的站立格（-1 = 底边那一行，站在画板外） */
-  private _standFor(t: number): number {
-    const { w } = this;
-    const n = this._cells.length;
-    if (t >= n - w) return -1;
-    const D = this._D;
-    const x = t % w;
-    let best = -1, c = INF;
-    if (t >= w && D[t - w] < c) { c = D[t - w]; best = t - w; }
-    if (x > 0 && D[t - 1] < c) { c = D[t - 1]; best = t - 1; }
-    if (x < w - 1 && D[t + 1] < c) { c = D[t + 1]; best = t + 1; }
-    if (D[t + w] < c) { c = D[t + w]; best = t + w; }
     return best;
   }
 
@@ -418,62 +391,6 @@ export class Game {
     this._inFlight++;
     s.remaining--;
     if (s.remaining <= 0) this._slots[slot] = null;
-  }
-
-  /**
-   * 任意 hintX：多源最短路找最便宜的目标块。返回格子下标（-1 = 没有），站立格写进 sFoundStand，
-   * 站在画板外时入口列写进 sFoundEntry；路径通过 sPar 回溯（-1 结束）。
-   */
-  private _search(color: number, hint: number): number {
-    const { w, h } = this;
-    const n = w * h;
-    ensureScratch(n, w);
-    const stamp = sStamp;
-    const cells = this._cells, reserved = this._reserved;
-    const mark = sMark, done = sDone, dist = sDist, par = sPar, qNode = sQNode, qCost = sQCost, order = sOrder;
-    // 入口列按 |x - hint| 从小到大排（平局取小的 x）
-    let L = Math.floor(hint), R = L + 1, k = 0;
-    while (k < w) {
-      const okL = L >= 0 && L < w, okR = R >= 0 && R < w;
-      if (okL && (!okR || hint - L <= R - hint)) order[k++] = L--;
-      else if (okR) order[k++] = R++;
-      else if (L >= w) L--;
-      else R++;
-    }
-    const base = (h - 1) * w;
-    let src = 0, head = 0, tail = 0;
-    for (;;) {
-      const srcCost = src < w ? 7 * Math.abs(2 * order[src] - 2 * hint) : INF;
-      if (src < w && (head >= tail || srcCost <= qCost[head])) {
-        const x = order[src++];
-        const b = base + x;
-        const v = cells[b];
-        if (v === color && !reserved[b]) { sFoundStand = -1; sFoundEntry = x; return b; }
-        if (v < 0) {
-          const c = srcCost + STEP;
-          if (mark[b] !== stamp || c < dist[b]) {
-            mark[b] = stamp; dist[b] = c; par[b] = -1;
-            qNode[tail] = b; qCost[tail++] = c;
-          }
-        }
-        continue;
-      }
-      if (head >= tail) return -1;
-      const i = qNode[head], c = qCost[head++];
-      if (done[i] === stamp || c > dist[i]) continue;
-      done[i] = stamp;
-      const x = i % w;
-      // 先看邻居里有没有目标（上、左、右、下）
-      if (i >= w) { const j = i - w; if (cells[j] === color && !reserved[j]) { sFoundStand = i; return j; } }
-      if (x > 0) { const j = i - 1; if (cells[j] === color && !reserved[j]) { sFoundStand = i; return j; } }
-      if (x < w - 1) { const j = i + 1; if (cells[j] === color && !reserved[j]) { sFoundStand = i; return j; } }
-      if (i + w < n) { const j = i + w; if (cells[j] === color && !reserved[j]) { sFoundStand = i; return j; } }
-      const nc = c + STEP;
-      if (i >= w) { const j = i - w; if (cells[j] < 0 && (mark[j] !== stamp || nc < dist[j])) { mark[j] = stamp; dist[j] = nc; par[j] = i; qNode[tail] = j; qCost[tail++] = nc; } }
-      if (x > 0) { const j = i - 1; if (cells[j] < 0 && (mark[j] !== stamp || nc < dist[j])) { mark[j] = stamp; dist[j] = nc; par[j] = i; qNode[tail] = j; qCost[tail++] = nc; } }
-      if (x < w - 1) { const j = i + 1; if (cells[j] < 0 && (mark[j] !== stamp || nc < dist[j])) { mark[j] = stamp; dist[j] = nc; par[j] = i; qNode[tail] = j; qCost[tail++] = nc; } }
-      if (i + w < n) { const j = i + w; if (cells[j] < 0 && (mark[j] !== stamp || nc < dist[j])) { mark[j] = stamp; dist[j] = nc; par[j] = i; qNode[tail] = j; qCost[tail++] = nc; } }
-    }
   }
 
   /** 机器人拿起方块：格子变空、重新计算可达性、inFlight 减 1。只能对已认领的格子调用 */
@@ -551,7 +468,7 @@ export class Game {
       for (let s = 0; s < slots.length; s++) {
         const sl = slots[s];
         if (sl === null || this._exp[sl.color].length === 0) continue;
-        const cell = this._pickDefault(sl.color);
+        const cell = this._pickTarget(sl.color);
         this._reserve(s, cell);
         this.pickup(cell);
         progress = true;

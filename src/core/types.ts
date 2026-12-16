@@ -27,7 +27,7 @@ export interface LevelData {
   h: number;
   palette: Hex[];
   /**
-   * 行优先，长度 w*h。第 0 行 = 画板最上面（离玩家最远），第 h-1 行 = 底边（机器人唯一的入口）。
+   * 行优先，长度 w*h。第 0 行 = 画板最上面（离玩家最远），第 h-1 行 = 底边（机器人也可以从左、右两边进场）。
    * 每格一个字符：'0'..'9','a'..'z' = palette 下标（36 进制），'.' = 一开始就是空的。
    * 用 level.ts 里的 decodeCells / encodeCells 转换。
    */
