@@ -4,7 +4,7 @@
 // 领任务：先挑通道已经清空（或挡路的块有机器人确定马上拿走）的；没有就挑"挡路的块都已经有机器人去搬了"的，
 // 走进画面跟在后面排队，路一空就接着走。都没有就不从槽位里出来（不在出发点干站着）。
 // （不会互相卡死：最早那个没派出去的任务，挡路的块一定都已经派出去或搬完了；机器人之间不互相挡路。）
-//   出现（pop）→ 走到入口列底边下方 → 沿路径往里走，前面的块还没搬走就停在最近的空格子排队（go）
+//   出现（pop）→ 走到左、右或下方的入口 → 沿路径往里走，前面的块还没搬走就停在最近的空格子排队（go）
 //   → 拿起（pick，画面上的块才消失）→ 原路返回、走到回收口（back）→ 沉下去（sink）。
 // 画面上的方块（vis）落后于引擎：引擎已经拆掉、但机器人还没搬走的块仍然显示。
 import * as THREE from 'three';
@@ -29,6 +29,7 @@ interface Bot {
   slot: number; color: number;
   path: number[]; // 拉平的 x,z 路点
   pi: number;
+  entryLen: number; // 从槽位绕到画板外侧的路点数
   inLen: number; // 进去那段路有几个路点（回程倒着走）
   claim: Claim | null; clear: boolean; // clear = 通道已经确认没有挡路的块
   waitCell: number; // 正在排队等的格子（-1 = 没在排队），别的机器人排队时会让开这个格子
@@ -105,7 +106,7 @@ export class Crew {
     this.events = events;
     for (let k = 0; k < MAX_BOTS; k++) {
       this.bots.push({ mode: M.Off, x: 0, z: 0, yaw: Math.PI, phase: 0, swing: 0, t: 0, slot: 0, color: -1,
-        path: [], pi: 0, inLen: 0, claim: null, clear: false, waitCell: -1, stopped: false, targetX: 0, targetZ: 0, carry: false, scale: 0, drop: 0,
+        path: [], pi: 0, entryLen: 0, inLen: 0, claim: null, clear: false, waitCell: -1, stopped: false, targetX: 0, targetZ: 0, carry: false, scale: 0, drop: 0,
         homeX: 0, homeZ: 0, moving: false });
     }
   }
@@ -341,21 +342,18 @@ export class Crew {
     this.separate(dt);
   }
 
-  /** 路点下标 i 对应的格子（0、1 是画板外的入口路点，返回 -1） */
-  private cellAt(b: Bot, i: number) { return i >= 2 ? b.claim!.path[i - 2] : -1; }
-
   /** 从机器人前面开始，第一个还没被搬走的块所在的路点下标；全空返回 -1 */
   private firstBlocked(b: Bot) {
     const path = b.claim!.path, vis = this.vis;
-    for (let i = Math.max(2, b.pi); i < path.length + 2; i++) if (vis[path[i - 2]]) return i;
+    for (let i = Math.max(b.entryLen, b.pi); i < path.length + b.entryLen; i++) if (vis[path[i - b.entryLen]]) return i;
     return -1;
   }
 
   /** 在 ≤ want 的路点里挑一个没人排队的格子停（不往回退）；挑不到就停在 want */
   private queueSpot(b: Bot, want: number) {
-    const lo = Math.max(2, b.pi - 1);
+    const lo = Math.max(b.entryLen, b.pi - 1);
     for (let i = want; i >= lo; i--) {
-      const c = this.cellAt(b, i);
+      const c = b.claim!.path[i - b.entryLen];
       if (c === b.waitCell || this.waitAt[c] === 0) { this.setWait(b, c); return i; }
     }
     this.setWait(b, -1);
@@ -442,9 +440,18 @@ export class Crew {
     const w = st.w;
     const p = b.path;
     p.length = 0;
-    // 入口：入口列底边下方，先走到稍远一点的位置再直着进去
-    const ex = st.wx(claim.entryX);
-    p.push(ex, 1.4, ex, 0.5);
+    if (claim.entrySide === 'bottom') {
+      const ex = st.wx(claim.entryX);
+      p.push(ex, 1.4, ex, 0.5);
+    } else {
+      const dir = claim.entrySide === 'left' ? -1 : 1;
+      const outerX = dir * (w / 2 + 1.25);
+      const entry = claim.path[0] ?? claim.cell;
+      const z = st.wz(Math.floor(entry / w));
+      // 先绕过底角，再沿画板外侧走到入口所在行。
+      p.push(outerX, 1.4, outerX, z, dir * (w / 2 + 0.5), z);
+    }
+    b.entryLen = p.length / 2;
     for (const c of claim.path) p.push(st.wx(c % w), st.wz((c / w) | 0));
     b.inLen = p.length / 2;
     b.pi = 0;

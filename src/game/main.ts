@@ -393,7 +393,13 @@ function checkStatus() {
     const acts: { label: string; primary?: boolean; run: () => void }[] = [];
     if (game.canUndo()) acts.push({ label: 'Undo', primary: true, run: () => doUndo() });
     acts.push({ label: 'Restart', primary: !game.canUndo(), run: () => doRestart() });
-    showOverlay('Slots are full', "The robots can't reach any of these colors.", acts);
+    const free = game.slots().filter((slot) => slot === null).length;
+    const pairWaiting = free === 1 && game.columns().some((_, col) => game?.pickGroup(col)?.length === 2);
+    if (pairWaiting) {
+      showOverlay('Linked tiles need two slots', 'One slot is free. Undo a move to leave two slots open for the pair.', acts);
+    } else {
+      showOverlay(free === 0 ? 'Slots are full' : 'No moves left', "The robots can't reach any more blocks with these tiles.", acts);
+    }
   }
 }
 

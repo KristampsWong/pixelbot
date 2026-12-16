@@ -18,15 +18,15 @@ function checkClaim(g: Game, c: Claim) {
   expect(g.isReserved(c.cell)).toBe(true);
   expect(g.cell(c.cell)).toBe(c.color);
   const ty = Math.floor(c.cell / w);
+  const entry = c.path[0] ?? c.cell;
+  expect(entry % w).toBe(c.entryX);
+  if (c.entrySide === 'bottom') expect(Math.floor(entry / w)).toBe(h - 1);
+  else expect(entry % w).toBe(c.entrySide === 'left' ? 0 : w - 1);
   if (c.stand === -1) {
-    expect(ty).toBe(h - 1);
     expect(c.path).toEqual([]);
-    expect(c.entryX).toBe(c.cell % w);
     return;
   }
   expect(c.path.length).toBeGreaterThan(0);
-  expect(c.path[0]).toBeGreaterThanOrEqual((h - 1) * w); // 从底边那一行开始
-  expect(c.path[0] % w).toBe(c.entryX);
   expect(c.path[c.path.length - 1]).toBe(c.stand);
   for (const p of c.path) expect(g.cell(p)).toBe(-1); // 只走空格子
   for (let k = 1; k < c.path.length; k++) {
@@ -39,20 +39,20 @@ function checkClaim(g: Game, c: Claim) {
 }
 
 describe('exposure', () => {
-  it('bottom row is exposed, buried cells are not', () => {
+  it('all three entry edges are exposed; the top centre is buried', () => {
     const g = new Game(mk(['000', '000', '000'], [[[0, 9]]]));
-    expect(exposedMap(g)).toBe('###\n###\nEEE\n');
+    expect(exposedMap(g)).toBe('E#E\nE#E\nEEE\n');
     expect(g.remainingBlocks()).toBe(9);
   });
 
   it('a sealed empty pocket does not expose its neighbours', () => {
     const g = new Game(mk(['000', '0.0', '000'], [[[0, 8]]]));
-    expect(exposedMap(g)).toBe('###\n#.#\nEEE\n');
+    expect(exposedMap(g)).toBe('E#E\nE.E\nEEE\n');
   });
 
   it('an empty channel from the bottom exposes the cells around it', () => {
     const g = new Game(mk(['000', '0.0', '0.0'], [[[0, 7]]]));
-    expect(exposedMap(g)).toBe('#E#\nE.E\nE.E\n');
+    expect(exposedMap(g)).toBe('EEE\nE.E\nE.E\n');
   });
 
   it('removing a block exposes what was behind it, and opens sealed pockets', () => {
@@ -114,22 +114,39 @@ describe('claim', () => {
     expect(right).toMatchObject({ cell: 9, stand: -1, entryX: 4, path: [] });
   });
 
+  it('claims blocks directly from both sides and walks through the left opening', () => {
+    const g = new Game(mk(['102', '330'], [[[1, 1]], [[2, 1]], [[0, 2]], [[3, 2]]], 2));
+    g.pick(0);
+    const left = g.claim(0)!;
+    expect(left).toMatchObject({ cell: 0, entrySide: 'left', stand: -1, path: [] });
+    g.pickup(left.cell);
+    g.pick(1);
+    const right = g.claim(0, 2)!;
+    expect(right).toMatchObject({ cell: 2, entrySide: 'right', stand: -1, path: [] });
+    // 右边机器人还在路上；上方中间的方块只能从左边的空格拆。
+    g.pick(2);
+    const c = g.claim(0)!;
+    expect(c.entrySide).toBe('bottom');
+    g.pickup(c.cell);
+    const interior = g.claim(0)!;
+    expect(interior).toMatchObject({ cell: 1, entrySide: 'left', stand: 0, path: [0] });
+    checkClaim(g, interior);
+  });
+
   it('reserved cells block others and cannot be re-claimed', () => {
-    // 一列：上 1，下 0
-    const g = new Game(mk(['1', '0'], [[[0, 1]], [[1, 1]]], 2));
+    const g = new Game(mk(['212', '202'], [[[0, 1]], [[1, 1]], [[2, 4]]], 2));
     g.pick(0);
     g.pick(1);
     const c = g.claim(0)!;
-    expect(c.cell).toBe(1);
-    expect(g.isReserved(1)).toBe(true);
-    expect(g.isExposed(1)).toBe(false);
+    expect(c.cell).toBe(4);
+    expect(g.isReserved(4)).toBe(true);
+    expect(g.isExposed(4)).toBe(false);
     expect(g.claim(0)).toBeNull(); // 槽位已经空了
-    // 颜色 1 被挡着：认领中的块仍然挡路
-    expect(g.isExposed(0)).toBe(false);
+    expect(g.isExposed(1)).toBe(false);
     expect(g.canClaim(1)).toBe(false);
     expect(g.claim(1)).toBeNull();
-    g.pickup(1);
-    expect(g.isExposed(0)).toBe(true);
+    g.pickup(4);
+    expect(g.isExposed(1)).toBe(true);
     expect(g.canClaim(1)).toBe(true);
   });
 
@@ -144,7 +161,7 @@ describe('claim', () => {
         if (c) { expect(seen.has(c.cell)).toBe(false); seen.add(c.cell); }
       }
     }
-    expect(seen.size).toBe(3); // 只有底边 3 块露出
+    expect(seen.size).toBe(5); // 上边中间的格子还被挡住
   });
 
   it('slot is freed when remaining hits 0 while the robot is still in flight', () => {
@@ -216,14 +233,15 @@ describe('claim', () => {
   });
 });
 
-/** 暴力算：这种颜色露出的块里最小的"走进去的格子数 + |入口列 - hint| × 0.35" */
+/** 从每个入口独立做 BFS，验证所选路线的代价。 */
 function bruteMinCost(g: Game, color: number, hint: number): number {
   const { w, h } = g;
   const n = w * h;
   let best = Infinity;
-  for (let ex = 0; ex < w; ex++) {
-    const off = Math.abs(ex - hint) * 0.35;
-    const b = (h - 1) * w + ex;
+  for (let b = 0; b < n; b++) {
+    const ex = b % w, depth = h - 1 - Math.floor(b / w);
+    if (depth > 0 && ex !== 0 && ex !== w - 1) continue;
+    const off = depth + Math.abs(ex - hint) * 0.35;
     if (g.cell(b) === color && !g.isReserved(b)) best = Math.min(best, off);
     if (g.cell(b) !== -1) continue;
     const dist = new Array(n).fill(-1);
@@ -258,7 +276,9 @@ describe('claim picks the cheapest target', () => {
         const hint = r() < 0.5 ? (g.w - 1) / 2 : r() * 12 - 1;
         const expected = bruteMinCost(g, g.slots()[s]!.color, hint);
         const c = g.claim(s, hint)!;
-        const cost = c.path.length + Math.abs(c.entryX - hint) * 0.35;
+        const entry = c.path[0] ?? c.cell;
+        const depth = g.h - 1 - Math.floor(entry / g.w);
+        const cost = depth + c.path.length + Math.abs(c.entryX - hint) * 0.35;
         expect(cost).toBeCloseTo(expected, 9);
         g.pickup(c.cell);
       }
@@ -279,8 +299,7 @@ describe('status', () => {
   });
 
   it('loses when all slots are full, nothing is claimable and nothing is in flight', () => {
-    // 一列：上 2，中 1，下 0
-    const g = new Game(mk(['2', '1', '0'], [[[2, 1]], [[1, 1]], [[0, 1]]], 2));
+    const g = new Game(mk(['323', '313', '303'], [[[2, 1]], [[1, 1]], [[0, 1]], [[3, 6]]], 2));
     g.pick(0);
     expect(g.status()).toBe('playing');
     g.pick(1);
@@ -289,7 +308,7 @@ describe('status', () => {
   });
 
   it('is NOT lost while a robot is in flight', () => {
-    const g = new Game(mk(['2', '1', '0'], [[[2, 1]], [[1, 1]], [[0, 1]]], 2));
+    const g = new Game(mk(['323', '313', '303'], [[[2, 1]], [[1, 1]], [[0, 1]], [[3, 6]]], 2));
     g.pick(2);
     const c = g.claim(0)!; // 0 被认领，槽位空出来
     g.pick(0);
@@ -300,6 +319,8 @@ describe('status', () => {
     expect(g.status()).toBe('playing');
     g.pickup(c.cell);
     expect(g.status()).toBe('playing');
+    g.settle();
+    g.pick(3);
     g.settle();
     expect(g.status()).toBe('won');
   });

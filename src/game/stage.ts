@@ -216,7 +216,7 @@ export class Stage {
     cam.aspect = this.viewW / this.viewH;
     const tilt = THREE.MathUtils.degToRad(60);
     const zMin = -this.h - 0.8, zMax = this.slotZ + 0.9 + this.padSize / 2 + 0.5;
-    const halfW = Math.max(this.w / 2 + 0.8, (this.slotX[this.slotCount - 1] ?? 0) + this.padSize / 2 + 0.3);
+    const halfW = Math.max(this.w / 2 + 1.65, (this.slotX[this.slotCount - 1] ?? 0) + this.padSize / 2 + 0.3);
     const pts = [
       [-halfW, 0.45, zMin], [halfW, 0.45, zMin], [-halfW, 0.45, 0.8], [halfW, 0.45, 0.8],
       [-halfW, 0, zMax], [halfW, 0, zMax], [0, 1.6, this.slotZ - 0.5],

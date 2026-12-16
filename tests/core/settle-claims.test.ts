@@ -17,7 +17,9 @@ describe('settleClaims', () => {
       const replay = (claims: ReturnType<Game['settleClaims']>) => {
         for (const c of claims) {
           for (const p of c.path) expect(visual[p]).toBe(0); // 路上的格子已经被前面的认领拆掉
-          if (c.stand < 0) expect(Math.floor(c.cell / lv.w)).toBe(lv.h - 1);
+          const entry = c.path[0] ?? c.cell;
+          if (c.entrySide === 'bottom') expect(Math.floor(entry / lv.w)).toBe(lv.h - 1);
+          else expect(entry % lv.w).toBe(c.entrySide === 'left' ? 0 : lv.w - 1);
           expect(visual[c.cell]).toBe(1);
           visual[c.cell] = 0;
         }

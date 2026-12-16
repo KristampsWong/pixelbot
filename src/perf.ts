@@ -1,8 +1,9 @@
-// 3D 性能测试：方块画板 + 机器人按真实寻路规则（只从底边进入、只能拆露出来的方块）拆方块。
+// 3D 性能测试：方块画板 + 机器人从左、右、下三边进入，只拆露出来的方块拆方块。
 // URL 参数：?w=32&h=28&bots=300&dpr=2&aa=1
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { entrySide } from './core/game.ts';
 
 const params = new URLSearchParams(location.search);
 const W = clampInt(params.get('w'), 8, 64, 32);
@@ -23,13 +24,15 @@ const N = W * H;
 const cellColor = new Int16Array(N);
 const cellState = new Uint8Array(N);
 const reach = new Int32Array(N); // 空格子到外部的 BFS 距离，-1 = 走不到
-const parent = new Int32Array(N); // 朝外走的下一个格子，-1 = 直接到外部（底边）
+const parent = new Int32Array(N); // 朝外走的下一个格子，-1 = 直接到外部
 const exposedVia = new Int32Array(N); // 露出的方块：机器人站在哪个格子拆它，-1 = 站在画板外
 const exposedDist = new Int32Array(N);
 let exposed: number[] = [];
 let filledCount = 0;
 let bfsDirty = true;
 const idx = (x: number, y: number) => y * W + x; // y=0 是离玩家最近的底边
+// 性能页的行顺序与游戏关卡相反。
+const sideAt = (x: number, y: number) => entrySide(idx(x, H - 1 - y), W, H);
 
 const PALETTE = ['#5ec8e8', '#e8f6fb', '#6dbb4a', '#8a5a3b', '#e2394f', '#b8213a', '#f6c445', '#ffffff', '#6b3f2a', '#b04fd6'];
 const paletteColors = PALETTE.map((c) => new THREE.Color(c));
@@ -64,9 +67,10 @@ const queue = new Int32Array(N);
 function recomputeReach() {
   reach.fill(-1);
   let head = 0, tail = 0;
-  for (let x = 0; x < W; x++) {
-    const i = idx(x, 0);
-    if (cellState[i] === EMPTY) { reach[i] = 0; parent[i] = -1; queue[tail++] = i; }
+  for (let i = 0; i < N; i++) {
+    if (cellState[i] === EMPTY && sideAt(i % W, Math.floor(i / W))) {
+      reach[i] = 0; parent[i] = -1; queue[tail++] = i;
+    }
   }
   while (head < tail) {
     const i = queue[head++];
@@ -83,7 +87,7 @@ function recomputeReach() {
     if (cellState[i] !== FILLED) continue;
     const x = i % W, y = (i / W) | 0;
     let best = -2, bestD = 1e9;
-    if (y === 0) { best = -1; bestD = 0; }
+    if (sideAt(x, y)) { best = -1; bestD = 0; }
     const tryN = (j: number) => { if (reach[j] >= 0 && reach[j] + 1 < bestD) { best = j; bestD = reach[j] + 1; } };
     if (x > 0) tryN(i - 1); if (x < W - 1) tryN(i + 1);
     if (y > 0) tryN(i - W); if (y < H - 1) tryN(i + W);
@@ -246,16 +250,21 @@ function tryAssign(b: Bot): boolean {
   }
   if (best < 0) return false;
   cellState[best] = RESERVED;
-  // 路线：站立格子 → 顺着 parent 往外 → 底边外一格；反过来就是进去的路
+  // 从站立格回溯到入口，再接上绕过画板底角的外侧路段。
   const out: THREE.Vector2[] = [];
-  let via = exposedVia[best];
-  const tx = best % W;
-  if (via === -1) {
-    out.push(new THREE.Vector2(wx(tx), wz(-1)));
-  } else {
-    let c = via, last = via;
-    while (c !== -1) { out.push(new THREE.Vector2(wx(c % W), wz((c / W) | 0))); last = c; c = parent[c]; }
-    out.push(new THREE.Vector2(wx(last % W), wz(-1)));
+  let entry = best;
+  for (let c = exposedVia[best]; c !== -1; c = parent[c]) {
+    out.push(new THREE.Vector2(wx(c % W), wz(Math.floor(c / W))));
+    entry = c;
+  }
+  const x = entry % W, y = Math.floor(entry / W);
+  const side = sideAt(x, y);
+  if (side === 'bottom') out.push(new THREE.Vector2(wx(x), 0.5));
+  else {
+    const dir = side === 'left' ? -1 : 1;
+    const outerX = dir * (W / 2 + 1.25);
+    const z = wz(y);
+    out.push(new THREE.Vector2(dir * (W / 2 + 0.5), z), new THREE.Vector2(outerX, z), new THREE.Vector2(outerX, 1.4));
   }
   const inPath = out.slice().reverse();
   b.inPath = inPath;
