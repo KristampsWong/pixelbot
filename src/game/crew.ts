@@ -443,6 +443,13 @@ export class Crew {
     if (claim.entrySide === 'bottom') {
       const ex = st.wx(claim.entryX);
       p.push(ex, 1.4, ex, 0.5);
+    } else if (claim.entrySide === 'top') {
+      // 从离入口近的那一侧绕到画板上方，再沿上沿走到入口所在列。
+      const ex = st.wx(claim.entryX);
+      const dir = ex < 0 ? -1 : 1;
+      const outerX = dir * (w / 2 + 1.25);
+      const topZ = st.wz(0) - 1.75, edgeZ = st.wz(0) - 1;
+      p.push(outerX, 1.4, outerX, topZ, ex, topZ, ex, edgeZ);
     } else {
       const dir = claim.entrySide === 'left' ? -1 : 1;
       const outerX = dir * (w / 2 + 1.25);

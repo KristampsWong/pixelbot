@@ -32,7 +32,8 @@ let filledCount = 0;
 let bfsDirty = true;
 const idx = (x: number, y: number) => y * W + x; // y=0 是离玩家最近的底边
 // 性能页的行顺序与游戏关卡相反。
-const sideAt = (x: number, y: number) => entrySide(idx(x, H - 1 - y), W, H);
+// 性能测试只模拟下、左、右三边进场（顶边入口的绕行路线在游戏里，这里不需要）
+const sideAt = (x: number, y: number) => { const s = entrySide(idx(x, H - 1 - y), W, H); return s === 'top' ? null : s; };
 
 const PALETTE = ['#5ec8e8', '#e8f6fb', '#6dbb4a', '#8a5a3b', '#e2394f', '#b8213a', '#f6c445', '#ffffff', '#6b3f2a', '#b04fd6'];
 const paletteColors = PALETTE.map((c) => new THREE.Color(c));

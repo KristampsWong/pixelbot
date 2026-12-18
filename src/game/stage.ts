@@ -1,4 +1,4 @@
-// 3D 场景：画板方块（一个 InstancedMesh）、回收口、5 个槽位底座、机器人的实例网格、相机取景。
+// 3D 场景：画板方块（一个 InstancedMesh）、墙、回收口、5 个槽位底座、机器人的实例网格、相机取景。
 // 坐标：x 向右；画板底边在 z = 0，第 r 行（0 = 最上面）的中心 z = r - h + 0.5；底边下方一格 z = 0.5。
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
@@ -23,6 +23,7 @@ export class Stage {
   slotX: number[] = [];
 
   private cubeMesh: THREE.InstancedMesh | null = null;
+  private wallMesh: THREE.InstancedMesh | null = null;
   private frame: THREE.Mesh | null = null;
   private edge: THREE.Mesh | null = null;
   private pads: THREE.Mesh[] = [];
@@ -45,6 +46,7 @@ export class Stage {
   static readonly zeroM4 = new THREE.Matrix4().makeScale(0, 0, 0);
   private readonly v3 = new THREE.Vector3();
   private readonly padEmpty = new THREE.Color('#fff6e8');
+  private readonly stone = new THREE.Color();
 
   constructor(canvasHost: HTMLElement) {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -143,6 +145,12 @@ export class Stage {
       this.cubeMesh = new THREE.InstancedMesh(cubeGeo, new THREE.MeshLambertMaterial(), w * h);
       this.cubeMesh.frustumCulled = false;
       this.scene.add(this.cubeMesh);
+      // 墙：比方块高一截的灰色石块，一眼能看出"拆不掉"
+      if (this.wallMesh) { this.scene.remove(this.wallMesh); disposeMesh(this.wallMesh); }
+      const wallGeo = new RoundedBoxGeometry(1, 0.72, 1, 1, 0.05);
+      this.wallMesh = new THREE.InstancedMesh(wallGeo, new THREE.MeshLambertMaterial(), w * h);
+      this.wallMesh.frustumCulled = false;
+      this.scene.add(this.wallMesh);
 
       if (this.frame) { this.scene.remove(this.frame); disposeMesh(this.frame); }
       this.frame = new THREE.Mesh(new RoundedBoxGeometry(w + 1.6, 0.2, h + 1.6, 2, 0.4), new THREE.MeshLambertMaterial({ color: '#fbefdc' }));
@@ -176,11 +184,19 @@ export class Stage {
 
   /** 按引擎状态重画整个画板（换关、撤销、重来时） */
   syncCubes(cell: (i: number) => number) {
-    const mesh = this.cubeMesh!;
+    const mesh = this.cubeMesh!, walls = this.wallMesh!;
     const { w, h, m4 } = this;
+    const stone = this.stone;
     for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) {
       const i = r * w + c;
       const v = cell(i);
+      if (v === -2) {
+        m4.makeTranslation(this.wx(c), 0.36, this.wz(r));
+        walls.setMatrixAt(i, m4);
+        // 每块石头深浅略有不同
+        const k = ((c * 73856093) ^ (r * 19349663)) >>> 0;
+        walls.setColorAt(i, stone.setRGB(0.42, 0.45, 0.5).multiplyScalar(0.9 + (k % 7) * 0.035));
+      } else walls.setMatrixAt(i, Stage.zeroM4);
       if (v < 0) mesh.setMatrixAt(i, Stage.zeroM4);
       else {
         m4.makeTranslation(this.wx(c), 0.21, this.wz(r));
@@ -190,6 +206,8 @@ export class Stage {
     }
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    walls.instanceMatrix.needsUpdate = true;
+    if (walls.instanceColor) walls.instanceColor.needsUpdate = true;
   }
 
   hideCube(i: number) {
@@ -215,7 +233,7 @@ export class Stage {
     const cam = this.camera;
     cam.aspect = this.viewW / this.viewH;
     const tilt = THREE.MathUtils.degToRad(60);
-    const zMin = -this.h - 0.8, zMax = this.slotZ + 0.9 + this.padSize / 2 + 0.5;
+    const zMin = -this.h - 2.2, zMax = this.slotZ + 0.9 + this.padSize / 2 + 0.5;
     const halfW = Math.max(this.w / 2 + 1.65, (this.slotX[this.slotCount - 1] ?? 0) + this.padSize / 2 + 0.3);
     const pts = [
       [-halfW, 0.45, zMin], [halfW, 0.45, zMin], [-halfW, 0.45, 0.8], [halfW, 0.45, 0.8],

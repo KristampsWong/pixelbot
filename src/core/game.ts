@@ -2,7 +2,8 @@
 // 纯逻辑：不碰 DOM / three.js，不管动画时间。界面负责"什么时候"调用 claim / pickup。
 //
 // 规则：
-// - 画板 w×h，第 h-1 行是底边，机器人可以从左、右、下三边进入，在画板里只能走已经空掉的格子（上下左右四连通）。
+// - 画板 w×h，第 h-1 行是底边，机器人可以从上、下、左、右四边进入，在画板里只能走已经空掉的格子（上下左右四连通）。
+// - 墙（-2）：拆不掉、不算在剩余方块里、不能走、也不算入口。
 // - 一个有颜色的方块"露出来"= 它贴着入口边，或者它上下左右有一个空格子能从入口走到。
 // - 牌区有若干列，只能点每列最前面那张。点了之后放进第一个空槽位。
 // - 槽位上的牌派机器人去拆同色的、露出来的方块，每派一个（claim）数量减 1。数量减到 0 时槽位立刻空出来，
@@ -12,16 +13,17 @@
 // - 输：所有槽位都满、没有机器人在路上（inFlight = 0）、并且没有一个槽位能认领到方块。
 //   （可达性只增不减：拆方块只会让更多方块露出来，所以只要还有机器人在路上就还不算输。）
 import type { LevelData, Tile } from './types.ts';
-import { decodeCells } from './level.ts';
+import { decodeCells, EMPTY } from './level.ts';
 
 export type Status = 'playing' | 'won' | 'lost';
-export type EntrySide = 'bottom' | 'left' | 'right';
+export type EntrySide = 'bottom' | 'left' | 'right' | 'top';
 
 export function entrySide(cell: number, w: number, h: number): EntrySide | null {
   if (cell >= (h - 1) * w) return 'bottom';
   const x = cell % w;
   if (x === 0) return 'left';
   if (x === w - 1) return 'right';
+  if (cell < w) return 'top';
   return null;
 }
 
@@ -47,7 +49,7 @@ export interface Claim {
 
 // ---------------------------------------------------------------------------------------------
 // 实现说明
-// - 每格路径代价为 40。侧边入口还计入从底部沿画板外侧走的距离，横向偏移按 0.35 倍计算。
+// - 每格路径代价为 40。侧边 / 顶边入口还计入从底部沿画板外侧绕过去的距离，横向偏移按 0.35 倍计算。
 // - 默认 hintX（画板中间）的"代价场"D[i]（空格子 i 从最便宜的入口走过来的代价，走不到 = Infinity）一直增量维护：
 //   pickup 时从新空出来的格子做一次单源松弛（只会变小），整局开销很小。所以默认 hintX 的 claim 只需要
 //   扫一遍这种颜色"露出、未认领"的块（每种颜色一个列表），取 (代价, 格子下标) 最小的。settle 也走这条路。
@@ -146,12 +148,16 @@ export class Game {
     const { w, h } = this;
     const costs = new Float64Array(w * h).fill(INF);
     for (let i = 0; i < costs.length; i++) {
-      if (entrySide(i, w, h)) costs[i] = (h - 1 - Math.floor(i / w)) * STEP + ENTRY_X_COST * Math.abs(i % w - hint);
+      const side = entrySide(i, w, h);
+      if (!side) continue;
+      // 顶边：先沿侧面绕到画板上方（比最上面一行的侧入口多走一格）
+      const up = side === 'top' ? h : h - 1 - Math.floor(i / w);
+      costs[i] = up * STEP + ENTRY_X_COST * Math.abs(i % w - hint);
     }
     return costs;
   }
 
-  /** 多源最短路：从左、右、下三边的空格出发。 */
+  /** 多源最短路：从四条边上的空格出发（墙不算）。 */
   private _fillDistances(D: Float64Array, off: Float64Array) {
     const w = this.w, cells = this._cells, n = cells.length;
     if (relaxQ.length < n + 1) {
@@ -162,7 +168,7 @@ export class Game {
     let head = 0, tail = 0;
     D.fill(INF);
     for (let i = 0; i < n; i++) {
-      if (cells[i] < 0 && off[i] !== INF) {
+      if (cells[i] === EMPTY && off[i] !== INF) {
         D[i] = off[i] + STEP;
         q[tail++] = i;
         queued[i] = 1;
@@ -175,7 +181,7 @@ export class Game {
       const x = i % w, nd = D[i] + STEP;
       for (let k = 0; k < 4; k++) {
         const j = k === 0 ? i - w : k === 1 ? (x > 0 ? i - 1 : -1) : k === 2 ? (x < w - 1 ? i + 1 : -1) : i + w;
-        if (j < 0 || j >= n || cells[j] >= 0 || nd >= D[j]) continue;
+        if (j < 0 || j >= n || cells[j] !== EMPTY || nd >= D[j]) continue;
         D[j] = nd;
         if (!queued[j]) {
           q[tail] = j;
@@ -226,15 +232,15 @@ export class Game {
       const i = q[head++];
       this._seeAround(i);
       const x = i % w, nd = D[i] + STEP;
-      if (i >= w && cells[i - w] < 0 && nd < D[i - w]) { D[i - w] = nd; q[tail++] = i - w; }
-      if (x > 0 && cells[i - 1] < 0 && nd < D[i - 1]) { D[i - 1] = nd; q[tail++] = i - 1; }
-      if (x < w - 1 && cells[i + 1] < 0 && nd < D[i + 1]) { D[i + 1] = nd; q[tail++] = i + 1; }
-      if (i + w < n && cells[i + w] < 0 && nd < D[i + w]) { D[i + w] = nd; q[tail++] = i + w; }
+      if (i >= w && cells[i - w] === EMPTY && nd < D[i - w]) { D[i - w] = nd; q[tail++] = i - w; }
+      if (x > 0 && cells[i - 1] === EMPTY && nd < D[i - 1]) { D[i - 1] = nd; q[tail++] = i - 1; }
+      if (x < w - 1 && cells[i + 1] === EMPTY && nd < D[i + 1]) { D[i + 1] = nd; q[tail++] = i + 1; }
+      if (i + w < n && cells[i + w] === EMPTY && nd < D[i + w]) { D[i + w] = nd; q[tail++] = i + w; }
     }
   }
 
   // ------------------------------------------------------------------ 查询
-  /** 格子当前颜色：-1 = 空（包括已经被拿起的），>= 0 = 颜色。已认领未拿起的方块仍返回颜色 */
+  /** 格子当前颜色：-1 = 空（包括已经被拿起的），-2 = 墙，>= 0 = 颜色。已认领未拿起的方块仍返回颜色 */
   cell(i: number): number { return this._cells[i]; }
   /** 已认领、还没被拿起 */
   isReserved(i: number): boolean { return this._reserved[i] === 1; }

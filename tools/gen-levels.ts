@@ -2,12 +2,13 @@
 // 输出 public/levels.json（LevelsFile，500 关，id 1..500）。输出是确定的：同样的代码 + 同样的求解器 → 同样的文件。
 //
 // 流程（每一关）：
-//   1. 关卡规划（planLevel）：独立挑选画板尺寸和颜色，各关使用同一难度区间。
+//   1. 关卡规划（planLevel）：画板 32–40、9–10 色，500 关全程同一个难度区间（不做从易到难）。
 //   2. 选图（Picker）：从 emoji 素材池挑一张颜色数合适、和最近 15 关不像的图；约 13% 的关卡重用
 //      ≥100 关之前用过一次的好图，并换背景样式 + 镜像。
-//   3. 用高辨识度的色板组装主体和分层边框，让边缘与内部的同色方块分区。
-//   4. 按每个颜色的方块总数拆分，独立洗牌后分到 4 列。
-//   5. 用 solver.rate() 验证可解性，优先选择落在目标区间的牌序。
+//   3. 组装画板（scene-boards.ts）：主体 + 外圈图案（用里面也有的颜色）+ 墙和门。
+//   4. 自然顺序（naturalOrder）：用规则引擎模拟一个理想玩家，牌的大小 ≤ 现在能拆的量，按这个顺序 1 个槽位就能过。
+//      再分到 4 列、按强度 p 扰动、加绑定牌。
+//   5. 用 solver.rate() 打分，p 自动调整直到落进目标区间；最后加隐藏牌（只影响显示）。
 //   --no-verify：用实际规则引擎模拟随机对局（可解性 = 有一局"能拆就拆"的对局赢了；
 //      难度 = 带随机乱点的对局输的比例，量纲和 solver 的 score 不同），每关只取第一个可解的结果。
 import fs from 'node:fs';
@@ -21,7 +22,6 @@ import type { PoolEntry } from './pool.mjs';
 import { Game } from '../src/core/game.ts';
 import { encodeCells, validateLevel } from '../src/core/level.ts';
 import type { LevelData, LevelsFile, Tile } from '../src/core/types.ts';
-import type { Rating } from '../src/core/solver.ts';
 import { composeScene, minimumColorDistance, strawberryBasket } from './scene-boards.ts';
 
 // ------------------------------------------------------------ 参数
@@ -35,17 +35,19 @@ const COUNT = Math.max(1, Math.min(500, Number(argVal('--count') ?? 500)));
 const OUT = path.resolve(argVal('--out') ?? path.join(ROOT, 'public/levels.json'));
 const QUIET = argv.includes('--quiet');
 
-const SLOTS = 5;
+const SLOTS = Number(argVal('--slots') ?? 4);
 const COLUMNS = 4;
 const MAX_COLORS = 11;
 const REPEAT_GAP = 100;
 const BATCH_SIZE = 4;
-const MAX_ATTEMPTS = 36; // 每张候选图最多试多少次牌序
-const MAX_ART_ATTEMPTS = 12;
-const SOLVER_MAX_NODES = 480;
-const BAND = [0.56, 0.65] as const;
-const TILE_SIZES = [56, 72, 88, 104, 120, 150, 175, 200] as const;
-const SCENE_TILE_SIZES = [200, 175, 150, 120, 185, 104, 150, 88] as const;
+const MAX_ATTEMPTS = 16; // 每张候选图最多试多少次扰动
+const MAX_ART_ATTEMPTS = 8;
+const SOLVER_MAX_NODES = Number(argVal('--nodes') ?? 20_000);
+// 难度区间（1 - 贪心胜率）：0.55–0.8 = 一个"能拆就拆"、不往后看的玩家 20%–45% 能过
+const BAND = [Number(argVal('--lo') ?? 0.55), Number(argVal('--hi') ?? 0.8)] as const;
+const MAX_TILE = 30; // 每张牌最多 30 块：一关五六十张牌，每一步都要想
+/** 固定扰动强度（调参用）：给了就不自动调 p，也不卡难度区间 */
+const FIXED_P = argVal('--p') === undefined ? null : Number(argVal('--p'));
 
 // ------------------------------------------------------------ 小工具
 type Rand = () => number;
@@ -94,6 +96,70 @@ function splitVaried(n: number, max: number, rand: Rand): number[] {
   return sizes;
 }
 
+/** 现在每种颜色"只靠这种颜色"能拆掉多少块：从露出来的同色方块出发、只穿过同色方块的连通块大小 */
+function drainable(g: Game, nColors: number): number[] {
+  const { w, h } = g;
+  const n = w * h;
+  const out = new Array(nColors).fill(0);
+  const seen = new Uint8Array(n);
+  const q: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const c = g.cell(i);
+    if (c < 0 || seen[i] || !g.isExposed(i)) continue;
+    seen[i] = 1; q.push(i);
+    while (q.length) {
+      const k = q.pop()!, x = k % w;
+      out[c]++;
+      for (const j of [k - w, x > 0 ? k - 1 : -1, x < w - 1 ? k + 1 : -1, k + w]) {
+        if (j >= 0 && j < n && !seen[j] && g.cell(j) === c) { seen[j] = 1; q.push(j); }
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * 自然顺序：用规则引擎模拟一个理想玩家拆图（1 个槽位）。每一步从"现在露出来的颜色"里按可拆量加权随机选一种，
+ * 出它计划中的下一张牌；牌的大小不超过"现在只靠这种颜色就能拆掉的块数"（不够就先出一张小的，余下的留到后面）。
+ * 拆哪几块由引擎决定，所以这个顺序在真实规则下 1 个槽位一定能过。
+ */
+function naturalOrder(base: Omit<LevelData, 'columns' | 'difficulty'>, rand: Rand): Tile[] {
+  const P = base.palette.length;
+  const g = new Game({ ...base, columns: [[]], slots: 1, difficulty: 0 });
+  g.recordUndo = false;
+  g.settle();
+  const queue = g.columns()[0] as Tile[];
+  const counts = new Array(P).fill(0);
+  for (let i = 0; i < g.w * g.h; i++) if (g.cell(i) >= 0) counts[g.cell(i)]++;
+  const plan = counts.map((n) => splitVaried(n, MAX_TILE, rand));
+  const seq: Tile[] = [];
+  while (g.remainingBlocks() > 0) {
+    const D = drainable(g, P);
+    const cands: number[] = [], wts: number[] = [];
+    for (let c = 0; c < P; c++) {
+      if (!plan[c].length || D[c] <= 0) continue;
+      const fit = Math.min(D[c], plan[c][0]) / plan[c][0];
+      cands.push(c); wts.push(fit ** 3 * (0.4 + rand()) + 1e-6);
+    }
+    if (!cands.length) throw new Error('naturalOrder: 没有可出的牌');
+    const c = pickWeighted(cands, wts, rand);
+    const want = plan[c][0];
+    const size = Math.min(want, D[c]);
+    if (size < want) {
+      // 现在只能拆一部分：先出一张小的，剩下的留给后面（太小的余数并到下一张里）
+      const rest = want - size;
+      if (rest < 3 && plan[c].length > 1 && plan[c][1] + rest <= MAX_TILE) { plan[c].shift(); plan[c][0] += rest; } else plan[c][0] = rest;
+    } else plan[c].shift();
+    const tile = { color: c, count: size };
+    queue.push(tile);
+    g.pick(0);
+    g.settle();
+    if (g.slots()[0] !== null) throw new Error('naturalOrder: 牌没有拆完');
+    seq.push({ ...tile });
+  }
+  return seq;
+}
+
 /** 按顺序分到 4 列：每列保持相对顺序（所以按原序列点一定能点到），长度差 ≤ 2 */
 function dealColumns(seq: Tile[], rand: Rand): Tile[][] {
   const cols: Tile[][] = Array.from({ length: COLUMNS }, () => []);
@@ -106,11 +172,48 @@ function dealColumns(seq: Tile[], rand: Rand): Tile[][] {
   return cols;
 }
 
-function shuffleDeck(deck: Tile[], rand: Rand) {
-  for (let i = deck.length - 1; i > 0; i--) {
-    const j = randInt(rand, 0, i);
-    [deck[i], deck[j]] = [deck[j], deck[i]];
+/** 扰动：p 越大交换越多、越远。只做交换，列长度不变 */
+function perturb(cols: Tile[][], p: number, rand: Rand): Tile[][] {
+  const out = cols.map((c) => c.map((t) => ({ ...t })));
+  const n = out.reduce((a, c) => a + c.length, 0);
+  const ops = Math.round(p * n * 0.8);
+  const shift = 1 + Math.round(p * 6);
+  for (let k = 0; k < ops; k++) {
+    const a = Math.floor(rand() * COLUMNS), b = Math.floor(rand() * COLUMNS);
+    if (!out[a].length || !out[b].length) continue;
+    const i = Math.floor(rand() * out[a].length);
+    const j = clamp(i + randInt(rand, -shift, shift), 0, out[b].length - 1);
+    if (a === b && i === j) continue;
+    const t = out[a][i]; out[a][i] = out[b][j]; out[b][j] = t;
   }
+  return out;
+}
+
+/** 加绑定：在相邻两列的同一排挑 n 对还没绑定的牌连起来（编号 1..n） */
+function addLinks(cols: Tile[][], n: number, rand: Rand): Tile[][] {
+  if (n <= 0) return cols;
+  const out = cols.map((c) => c.map((t) => ({ ...t })));
+  const cand: [number, number][] = [];
+  for (let c = 0; c + 1 < out.length; c++) {
+    const rows = Math.min(out[c].length, out[c + 1].length);
+    for (let i = 0; i < rows; i++) cand.push([c, i]);
+  }
+  for (let k = cand.length - 1; k > 0; k--) { const j = Math.floor(rand() * (k + 1)); [cand[k], cand[j]] = [cand[j], cand[k]]; }
+  let id = 1;
+  for (const [c, i] of cand) {
+    if (id > n) break;
+    if (out[c][i].link !== undefined || out[c + 1][i].link !== undefined) continue;
+    out[c][i].link = id;
+    out[c + 1][i].link = id;
+    id++;
+  }
+  return out;
+}
+
+/** 隐藏牌：排在后面时看不到颜色和数量（只影响显示，不影响解法） */
+function addHidden(level: LevelData, fraction: number) {
+  const rand = rng(hashStr(`hidden:${level.id}`));
+  for (const col of level.columns) for (let k = 1; k < col.length; k++) if (rand() < fraction) col[k].hidden = true;
 }
 
 // ------------------------------------------------------------ 关卡规划
@@ -121,15 +224,19 @@ interface Plan {
   colorsHi: number;
   maxTile: number;
   styles: BgStyle[];
+  links: number; // 绑定牌有几对
+  hidden: number; // 隐藏牌比例
 }
 
+// 全程同一难度：画板、绑定牌、隐藏牌都只是每关随机一点，不随关号增长
 function planLevel(id: number): Plan {
   const rand = rng(hashStr(`plan:${id}`));
   const board = id === 1 ? 36 : 32 + 2 * randInt(rand, 0, 4);
   return {
-    id, board, colorsLo: 9, colorsHi: 10,
-    maxTile: TILE_SIZES[TILE_SIZES.length - 1],
-    styles: ['solid', 'ground', 'bands', 'stripes', 'checker', 'clouds', 'patches', 'rings'],
+    id, board, colorsLo: 9, colorsHi: 10, maxTile: MAX_TILE,
+    styles: ['ground', 'bands', 'stripes', 'checker', 'clouds', 'patches', 'rings'],
+    links: randInt(rand, 1, 3),
+    hidden: 0.2 + 0.15 * rand(),
   };
 }
 
@@ -255,20 +362,33 @@ function proxyRate(level: LevelData): Score {
   return { solvable: true, score: lost / N, timedOut: false, nodes: 0 };
 }
 
+/**
+ * 难度 = 1 - "能拆就拆"贪心玩家的胜率（GREEDY_RUNS 局，种子固定）。
+ * 求解器（solver.rate 的 score）在这种大画板上基本分不出高低，所以只用 solve() 保证一定有解：
+ * 搜索超时也算不合格（不确定能不能过的关卡不要）。
+ */
 async function solverRate(): Promise<RateFn> {
-  const { rate } = await import('../src/core/solver.ts');
+  const { solve } = await import('../src/core/solver.ts');
   return (level) => {
-    const r: Rating = rate(level, { maxNodes: level.id === 1 ? 3_000 : SOLVER_MAX_NODES });
-    // 超时但已经找到解（只是 minSlots / safeRatio 没算完）：可解，分数是近似值
-    return { solvable: r.solvable, score: r.score, timedOut: r.timedOut, nodes: r.nodes };
+    const r = solve(level, { maxNodes: SOLVER_MAX_NODES });
+    if (!r.solvable) return { solvable: false, score: 1, timedOut: r.timedOut, nodes: r.nodes };
+    return { solvable: true, score: 1 - greedyWinRate(level), timedOut: false, nodes: r.nodes };
   };
+}
+
+const GREEDY_RUNS = 48;
+function greedyWinRate(level: LevelData, runs = GREEDY_RUNS): number {
+  const rand = rng(hashStr(`greedy:${level.id}`));
+  let won = 0;
+  for (let k = 0; k < runs; k++) if (playout(level, rand, 0)) won++;
+  return won / runs;
 }
 
 // ------------------------------------------------------------ 主流程
 interface Stats { attempts: number; unsolvable: number; timedOut: number; outOfBand: number; repicks: number; solverMs: number }
 const emptyStats = (): Stats => ({ attempts: 0, unsolvable: 0, timedOut: 0, outOfBand: 0, repicks: 0, solverMs: 0 });
 
-interface Made { level: LevelData; tries: number }
+interface Made { level: LevelData; tries: number; p: number }
 interface OrderJob { plan: Plan; comp: Composed; name: string }
 interface OrderResult { made: Made | null; stats: Stats }
 
@@ -276,33 +396,35 @@ function makeOrder({ plan, comp, name }: OrderJob, rateFn: RateFn, stats: Stats)
   const base: Omit<LevelData, 'columns' | 'difficulty'> = {
     id: plan.id, name, w: comp.w, h: comp.h, palette: comp.palette, cells: encodeCells(comp.cells), slots: SLOTS,
   };
-  const totals = comp.palette.map(() => 0);
-  for (const color of comp.cells) totals[color]++;
-  const attempts = VERIFY ? (plan.id === 1 ? 60 : MAX_ATTEMPTS) : 12;
-  let best: Made | null = null;
+  const [lo, hi] = BAND;
+  const mid = (lo + hi) / 2;
+  let best: { made: Made; d: number } | null = null;
+  // 扰动强度：从经验值开始，按结果加减调整（墙多的画板 p=0 就够难，墙少的要多打乱一些）
+  let pc = FIXED_P ?? 0.3;
+  const attempts = FIXED_P !== null ? 1 : VERIFY ? MAX_ATTEMPTS : 4;
   for (let attempt = 0; attempt < attempts; attempt++) {
-    const rand = rng(hashStr(plan.id === 1 ? `frame:1:${attempt}` : `scene:${plan.id}:${name}:${attempt}`));
-    const sizes = plan.id === 1 ? TILE_SIZES : SCENE_TILE_SIZES;
-    const size = sizes[attempt % sizes.length];
-    const deck = totals.flatMap((total, color) => splitVaried(total, size, rand).map((count) => ({ color, count })));
-    shuffleDeck(deck, rand);
-    const level: LevelData = { ...base, columns: dealColumns(deck, rand), difficulty: 0 };
-
+    const rand = rng(hashStr(`order:${plan.id}:${name}:${attempt}`));
+    const natural = dealColumns(naturalOrder(base, rand), rand);
+    const p = FIXED_P ?? clamp(pc * (0.8 + 0.4 * rand()), 0, 4);
+    const level: LevelData = { ...base, columns: addLinks(perturb(natural, p, rand), plan.links, rand), difficulty: 0 };
     const t0 = performance.now();
     const r = rateFn(level);
     stats.solverMs += performance.now() - t0;
     stats.attempts++;
     if (r.timedOut) stats.timedOut++;
-    if (!r.solvable) stats.unsolvable++;
-    const [lo, hi] = plan.id === 1 ? [0.59, 0.62] : BAND;
-    if (!r.solvable || r.timedOut) continue;
+    if (!r.solvable) { stats.unsolvable++; pc = Math.max(0, pc - 0.15); continue; }
     level.difficulty = round3(r.score);
-    const made = { level, tries: attempt + 1 };
-    if (!VERIFY || (r.score >= lo && r.score <= hi)) return made;
-    if (!best || Math.abs(r.score - 0.6) < Math.abs(best.level.difficulty - 0.6)) best = made;
+    const d = r.score < lo ? lo - r.score : r.score > hi ? r.score - hi : 0;
+    const made = { level, tries: attempt + 1, p };
+    if (!best || d < best.d || (d === best.d && Math.abs(r.score - mid) < Math.abs(best.made.level.difficulty - mid))) best = { made, d };
+    if (FIXED_P !== null || !VERIFY || d === 0) break;
+    // 太简单 → 多打乱；太难 → 少打乱（p 可以降到 0：完全按自然顺序）
+    pc = r.score < lo ? clamp(pc + 0.1 + pc * 0.3, 0, 4) : Math.max(0, pc - 0.1 - pc * 0.3);
   }
-  stats.outOfBand++;
-  return plan.id > 1 && best && best.level.difficulty >= 0.46 ? best : null;
+  if (!best) return null;
+  if (best.d > 0) stats.outOfBand++;
+  // 差得太远就换一张图
+  return FIXED_P !== null || best.d <= 0.06 ? best.made : null;
 }
 
 async function gradeInWorker(worker: Worker, job: OrderJob): Promise<OrderResult> {
@@ -315,7 +437,7 @@ async function gradeInWorker(worker: Worker, job: OrderJob): Promise<OrderResult
 async function main() {
   const T0 = performance.now();
   const stats = emptyStats();
-  console.log(`生成 ${COUNT} 关 → ${path.relative(ROOT, OUT)}（${VERIFY ? '用 solver.rate() 验证' : '--no-verify：用内置随机对局估计'}）`);
+  console.log(`生成 ${COUNT} 关 → ${path.relative(ROOT, OUT)}（${VERIFY ? '用 solve() 验证可解 + 贪心对局定难度' : '--no-verify：用内置随机对局估计'}）`);
 
   // 素材池 + 每张图的"自然颜色数"（maxColors=9 时像素化出几种颜色）
   const { unique, stats: poolStats } = loadPool();
@@ -366,6 +488,7 @@ async function main() {
       }
       for (const { id, plan, built, made } of batch) {
         if (!made || !built) throw new Error(`第 ${id} 关生成失败`);
+        addHidden(made.level, plan.hidden);
         const errs = validateLevel(made.level);
         if (errs.length) throw new Error(`第 ${id} 关数据不自洽：${errs.join('; ')}`);
         levels.push(made.level);
@@ -374,7 +497,7 @@ async function main() {
           const L = made.level;
           const nT = L.columns.reduce((a, c) => a + c.length, 0);
           console.log(`[${String(id).padStart(3)}/${COUNT}] ${((performance.now() - T0) / 1000).toFixed(1)}s  ${L.name} ${L.w}×${L.h} ${built.style}${built.mirror ? ' 镜像' : ''} ${L.palette.length}色 ${nT}张牌 `
-            + `分=${L.difficulty} 目标[${BAND[0]},${BAND[1]}] 试${made.tries}次`);
+            + `分=${L.difficulty} 目标[${BAND[0]},${BAND[1]}] p=${made.p.toFixed(2)} 试${made.tries}次`);
         }
       }
     }
@@ -389,7 +512,6 @@ async function main() {
     const L = m.made.level;
     if (L.palette.length > MAX_COLORS) problems.push(`#${L.id} ${L.palette.length} 色`);
     if (minimumColorDistance(L.palette) < 0.1) problems.push(`#${L.id} 色板间距不足`);
-    if (L.columns.flat().some((t) => t.link !== undefined)) problems.push(`#${L.id} 有绑定牌`);
     if (L.palette.length < m.plan.colorsLo || L.palette.length > m.plan.colorsHi) problems.push(`#${L.id} 颜色数 ${L.palette.length} 不在 [${m.plan.colorsLo},${m.plan.colorsHi}]`);
     if (L.w > 40 || L.h > 40) problems.push(`#${L.id} 画板 ${L.w}`);
     for (const col of L.columns) for (const t of col) if (t.count > m.plan.maxTile) problems.push(`#${L.id} 牌 ${t.count} > ${m.plan.maxTile}`);

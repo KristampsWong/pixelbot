@@ -1,12 +1,12 @@
 import type { LevelData, Tile } from '../../src/core/types.ts';
 import { encodeCells } from '../../src/core/level.ts';
 
-/** rows：从上到下，每行一个字符串，'.' = 空，'0'..'9' = 颜色 */
+/** rows：从上到下，每行一个字符串，'.' = 空，'#' = 墙，'0'..'9' = 颜色 */
 export function mk(rows: string[], columns: [number, number][][], slots = 5): LevelData {
   const h = rows.length, w = rows[0].length;
   const cells = rows.join('');
   let maxC = 0;
-  for (const ch of cells) if (ch !== '.') maxC = Math.max(maxC, parseInt(ch, 36));
+  for (const ch of cells) if (ch !== '.' && ch !== '#') maxC = Math.max(maxC, parseInt(ch, 36));
   for (const col of columns) for (const [c] of col) maxC = Math.max(maxC, c);
   const palette = Array.from({ length: maxC + 1 }, (_, i) => '#' + (i * 0x1f3a5b % 0xffffff).toString(16).padStart(6, '0'));
   return {

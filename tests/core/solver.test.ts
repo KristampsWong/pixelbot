@@ -17,7 +17,7 @@ function replay(level: LevelData, solution: number[], slots = level.slots): Game
 }
 
 // 中间一列封在两侧边框内：先囤顶上两张牌，才能点底部的解锁牌。
-const stack = mk(['323', '313', '303'], [[[2, 1], [1, 1], [0, 1], [3, 6]]], 5);
+const stack = mk(['###', '323', '313', '303'], [[[2, 1], [1, 1], [0, 1], [3, 6]]], 5);
 
 describe('solve', () => {
   it('finds a solution and replaying it wins', () => {
@@ -48,12 +48,12 @@ describe('solve', () => {
     expect(r.solution).toBeNull();
     expect(r.timedOut).toBe(false);
     // 两张牌颜色不对付、只有 1 个槽位
-    const lv = mk(['212', '202'], [[[1, 1]], [[0, 1], [2, 4]]], 1);
+    const lv = mk(['###', '212', '202'], [[[1, 1]], [[0, 1], [2, 4]]], 1);
     const r2 = solve(lv);
     expect(r2.solvable).toBe(true); // 先点第 2 列
     expect(r2.solution?.[0]).toBe(1);
     expect(replay(lv, r2.solution!).status()).toBe('won');
-    const lv3 = mk(['212', '202'], [[[1, 1], [0, 1], [2, 4]]], 1);
+    const lv3 = mk(['###', '212', '202'], [[[1, 1], [0, 1], [2, 4]]], 1);
     expect(solve(lv3).solvable).toBe(false);
   });
 
@@ -88,7 +88,7 @@ describe('rate', () => {
 
   it('safeRatio drops when some picks lead to a dead end', () => {
     // 两列：左列 [1(1块)]，右列 [0(1块)]；画板上 1 压在 0 上面；1 个槽位 → 点左列必输
-    const lv = mk(['212', '202'], [[[1, 1]], [[0, 1], [2, 4]]], 1);
+    const lv = mk(['###', '212', '202'], [[[1, 1]], [[0, 1], [2, 4]]], 1);
     const r = rate(lv);
     expect(r.solvable).toBe(true);
     expect(r.safeRatio).toBeCloseTo((1 / 2 + 1 + 1) / 3, 9); // 第一步 2 列里 1 列安全，第二步只有 1 列

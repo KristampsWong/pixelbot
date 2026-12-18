@@ -2,15 +2,17 @@
 import type { LevelData, Tile } from './types.ts';
 
 export const EMPTY = -1;
+/** 墙：拆不掉、不用拆、机器人穿不过去。cells 字符串里写 '#' */
+export const WALL = -2;
 
-/** cells 字符串 → Int16Array（-1 = 空，>=0 = palette 下标） */
+/** cells 字符串 → Int16Array（-1 = 空，-2 = 墙，>=0 = palette 下标） */
 export function decodeCells(level: Pick<LevelData, 'cells' | 'w' | 'h'>): Int16Array {
   const { cells, w, h } = level;
   if (cells.length !== w * h) throw new Error(`cells 长度 ${cells.length} ≠ ${w}×${h}`);
   const out = new Int16Array(w * h);
   for (let i = 0; i < cells.length; i++) {
     const ch = cells[i];
-    out[i] = ch === '.' ? EMPTY : parseInt(ch, 36);
+    out[i] = ch === '.' ? EMPTY : ch === '#' ? WALL : parseInt(ch, 36);
   }
   return out;
 }
@@ -21,7 +23,7 @@ export function encodeCells(cells: ArrayLike<number>): string {
   for (let i = 0; i < cells.length; i++) {
     const v = cells[i];
     if (v > 35) throw new Error('最多 36 种颜色');
-    s += v < 0 ? '.' : v.toString(36);
+    s += v === WALL ? '#' : v < 0 ? '.' : v.toString(36);
   }
   return s;
 }
