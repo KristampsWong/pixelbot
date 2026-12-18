@@ -22,7 +22,7 @@ import type { PoolEntry } from './pool.mjs';
 import { Game } from '../src/core/game.ts';
 import { encodeCells, validateLevel } from '../src/core/level.ts';
 import type { LevelData, LevelsFile, Tile } from '../src/core/types.ts';
-import { composeScene, minimumColorDistance, strawberryBasket } from './scene-boards.ts';
+import { composeScene, minimumColorDistance } from './scene-boards.ts';
 import type { BoardShape, RimMode, Variant, WallLayout } from './scene-boards.ts';
 
 // ------------------------------------------------------------ 参数
@@ -41,8 +41,8 @@ const COLUMNS = 4;
 const MAX_COLORS = 11;
 const REPEAT_GAP = 100;
 const BATCH_SIZE = 4;
-const MAX_ATTEMPTS = 16; // 每张候选图最多试多少次扰动
-const MAX_ART_ATTEMPTS = 8;
+const MAX_ATTEMPTS = 20; // 每张候选图最多试多少次扰动
+const MAX_ART_ATTEMPTS = 16;
 const SOLVER_MAX_NODES = Number(argVal('--nodes') ?? 20_000);
 // 难度区间（1 - 贪心胜率）：0.55–0.8 = 一个"能拆就拆"、不往后看的玩家 20%–45% 能过
 const BAND = [Number(argVal('--lo') ?? 0.55), Number(argVal('--hi') ?? 0.8)] as const;
@@ -270,15 +270,15 @@ function planLevel(id: number): Plan {
   const rand = rng(hashStr(`plan:${id}`));
   const board = id === 1 ? 36 : 32 + 2 * randInt(rand, 0, 4);
   return {
-    id, board, colorsLo: 9, colorsHi: 10, maxTile: MAX_TILE,
-    styles: ['ground', 'bands', 'stripes', 'checker', 'clouds', 'patches', 'rings'],
+    id, board, colorsLo: 7, colorsHi: 9, maxTile: MAX_TILE,
+    styles: ['ground', 'bands', 'stripes', 'clouds', 'patches', 'solid'],
     links: randInt(rand, 1, 3),
     hidden: 0.2 + 0.15 * rand(),
     variant: variantFor(id),
   };
 }
 
-const STYLE_WEIGHT: Record<BgStyle, number> = { solid: 1, ground: 1.4, bands: 1.2, stripes: 1, checker: 1, clouds: 1.2, patches: 1.6, rings: 0.6 };
+const STYLE_WEIGHT: Record<BgStyle, number> = { solid: 0.6, ground: 1.4, bands: 1.2, stripes: 0.8, checker: 0, clouds: 1.3, patches: 1.2, rings: 0 };
 const CAT_QUALITY: Record<string, number> = {
   'Animals & Nature': 1, 'Food & Drink': 1, Activities: 0.85, 'Travel & Places': 0.8, Objects: 0.7, 'Smileys & Emotion': 0.3, Symbols: 0.4,
 };
@@ -299,14 +299,18 @@ function art(item: PoolItem, size: number, maxColors: number, mergeDist: number)
 }
 
 /** 试着用这张图做出颜色数合适的画板 */
+const buildLog = { few: 0, many: 0, close: 0, ok: 0 };
+process.on('exit', () => { if (process.env.DEBUG_BUILD && isMainThread) console.log('tryBuild', buildLog); });
 function tryBuild(item: PoolItem, plan: Plan, style: BgStyle, mirror: boolean, rand: Rand): Composed | null {
-  const artSize = plan.board - 8;
-  const maxColors = randInt(rand, 4, 6);
-  for (const mergeDist of [0.075, 0.05]) {
-    const comp = composeScene(art(item, artSize, maxColors, mergeDist), {
+  const maxColors = randInt(rand, 5, 7);
+  for (const mergeDist of [0.085, 0.1]) {
+    const comp = composeScene((size) => art(item, size, maxColors, mergeDist), {
       board: plan.board, style, mirror, id: plan.id, seed: hashStr(`bg:${plan.id}:${item.e.short_name}`), variant: plan.variant,
     });
-    if (comp.palette.length >= plan.colorsLo && minimumColorDistance(comp.palette) >= 0.1) return comp;
+    const k = comp.palette.length;
+    const md = minimumColorDistance(comp.palette);
+    if (process.env.DEBUG_BUILD) buildLog[k < plan.colorsLo ? 'few' : k > plan.colorsHi ? 'many' : md < 0.085 ? 'close' : 'ok']++;
+    if (k >= plan.colorsLo && k <= plan.colorsHi && md >= 0.085) return comp;
   }
   return null;
 }
@@ -326,7 +330,10 @@ class Picker {
     if (plan.id === 1 && attempted.size === 0) {
       const item = this.items.find(({ e }) => e.short_name === 'strawberry');
       if (!item) throw new Error('缺少草莓素材记录');
-      return this.commit(plan, { item, comp: strawberryBasket(), style: 'bands', mirror: false, repeat: false });
+      // 第 1 关固定用草莓，和别的关一样组装
+      const comp = tryBuild(item, plan, 'clouds', false, rng(hashStr('pick:1')));
+      if (!comp) throw new Error('第 1 关草莓做不出合适的画板');
+      return this.commit(plan, { item, comp, style: 'clouds', mirror: false, repeat: false });
     }
     const nearby = this.recent.filter((r) => Math.abs(plan.id - r.id) <= 15);
     const tooClose = (item: PoolItem) => nearby.some((r) =>
@@ -443,7 +450,7 @@ function makeOrder({ plan, comp, name }: OrderJob, rateFn: RateFn, stats: Stats)
   for (let attempt = 0; attempt < attempts; attempt++) {
     const rand = rng(hashStr(`order:${plan.id}:${name}:${attempt}`));
     const natural = dealColumns(naturalOrder(base, rand), rand);
-    const p = FIXED_P ?? clamp(pc * (0.8 + 0.4 * rand()), 0, 4);
+    const p = FIXED_P ?? clamp(pc * (0.8 + 0.4 * rand()), 0, 6);
     const level: LevelData = { ...base, columns: addLinks(perturb(natural, p, rand), plan.links, rand), difficulty: 0 };
     const t0 = performance.now();
     const r = rateFn(level);
@@ -457,7 +464,7 @@ function makeOrder({ plan, comp, name }: OrderJob, rateFn: RateFn, stats: Stats)
     if (!best || d < best.d || (d === best.d && Math.abs(r.score - mid) < Math.abs(best.made.level.difficulty - mid))) best = { made, d };
     if (FIXED_P !== null || !VERIFY || d === 0) break;
     // 太简单 → 多打乱；太难 → 少打乱（p 可以降到 0：完全按自然顺序）
-    pc = r.score < lo ? clamp(pc + 0.1 + pc * 0.3, 0, 4) : Math.max(0, pc - 0.1 - pc * 0.3);
+    pc = r.score < lo ? clamp(pc + 0.1 + pc * 0.3, 0, 6) : Math.max(0, pc - 0.1 - pc * 0.3);
   }
   if (!best) return null;
   if (best.d > 0) stats.outOfBand++;
@@ -549,7 +556,7 @@ async function main() {
   for (const m of meta) {
     const L = m.made.level;
     if (L.palette.length > MAX_COLORS) problems.push(`#${L.id} ${L.palette.length} 色`);
-    if (minimumColorDistance(L.palette) < 0.1) problems.push(`#${L.id} 色板间距不足`);
+    if (minimumColorDistance(L.palette) < 0.085) problems.push(`#${L.id} 色板间距不足`);
     if (L.palette.length < m.plan.colorsLo || L.palette.length > m.plan.colorsHi) problems.push(`#${L.id} 颜色数 ${L.palette.length} 不在 [${m.plan.colorsLo},${m.plan.colorsHi}]`);
     if (L.w > 40 || L.h > 40) problems.push(`#${L.id} 画板 ${L.w}`);
     for (const col of L.columns) for (const t of col) if (t.count > m.plan.maxTile) problems.push(`#${L.id} 牌 ${t.count} > ${m.plan.maxTile}`);

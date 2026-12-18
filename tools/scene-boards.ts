@@ -1,17 +1,9 @@
 // 画板组装：主体图案 + 背景 + 外圈 + 墙和门 + 画板外形。
 // 每关的"变体"（墙型 / 画板外形 / 外圈 / 封住的边）由 gen-levels.ts 统一规划，保证相邻两关不重复。
-import { composeLevel, hexToRgb, labDist, labToRgb, rgbToHex, rgbToLab, rng } from './pixelize.mjs';
+import { hexToRgb, labDist, labToRgb, rgbToHex, rgbToLab, rng } from './pixelize.mjs';
 import type { Art, BgStyle, Composed } from './pixelize.mjs';
 
 const SWATCHES = ['#284961', '#76c9bc', '#f7ead2', '#e8ab28', '#8d4e27', '#c43656', '#f696a9', '#65406c', '#30714f', '#a6c957'];
-const PALETTES = [0, 15, 30, 60, 270, 300, 315].map((angle) => {
-  const radians = angle * Math.PI / 180;
-  const cos = Math.cos(radians), sin = Math.sin(radians);
-  return SWATCHES.map((hex) => {
-    const [l, a, b] = rgbToLab(hexToRgb(hex));
-    return rgbToHex(labToRgb([l, a * cos - b * sin, a * sin + b * cos]));
-  });
-});
 
 const STRAWBERRY = [
   '22222222222222222222222222',
@@ -78,6 +70,8 @@ interface Picture {
   cells: Int16Array; // w*w，palette 下标
   art: Uint8Array; // 1 = emoji 本体（不是背景）
   bgStyle: BgStyle;
+  /** 外圈用的颜色（palette 下标）；不给就从画面里挑 */
+  rim?: number[];
 }
 
 /** 外圈每条边的宽度（上、右、下、左），0 = 这条边没有外圈 */
@@ -166,38 +160,34 @@ function finishScene(pic: Picture, variant: Variant, widths: number[], seed: num
   const deepFirst = used.slice().sort((a, b) => b.depth - a.depth);
 
   const cells = Int16Array.from(pic.cells);
-  // ---------------- 外圈：用里面也有的颜色（同一种颜色分在好几层）
+  // ---------------- 外圈：比背景深一点的颜色 + 背景色（背景色在墙里面也有，同一种颜色分在好几层）
   if (band.some((b) => b)) {
-    const nRim = 2 + Math.floor(rand() * 3); // 2..4 种
-    const rim = used.filter((e) => e.count >= 15)
-      .map((e) => ({ e, key: -e.depth + rand() * 6 }))
-      .sort((a, b) => a.key - b.key).slice(0, nRim).map(({ e }) => e.color);
-    while (rim.length < 2) rim.push(deepFirst[rim.length % deepFirst.length].color);
+    let rim = pic.rim;
+    if (!rim) {
+      rim = used.filter((e) => e.count >= 15).map((e) => ({ e, key: -e.depth + rand() * 6 }))
+        .sort((a, b) => a.key - b.key).slice(0, 2).map(({ e }) => e.color);
+      while (rim.length < 2) rim.push(deepFirst[rim.length % deepFirst.length].color);
+    }
     const N = rim.length;
-    const pattern = Math.floor(rand() * 6);
-    const bw = 2 + Math.floor(rand() * 2);
-    const seeds = Array.from({ length: Math.max(8, Math.round(n / 28)) }, (_, k) => [rand() * w, rand() * w, k % N]);
+    const pattern = Math.floor(rand() * 5);
+    const bw = 3 + Math.floor(rand() * 2);
+    const seeds = Array.from({ length: Math.max(6, Math.round(n / 70)) }, (_, k) => [rand() * w, rand() * w, k % N]);
     const mix = Math.floor(rand() * 1000);
     for (let i = 0; i < n; i++) {
       if (!band[i]) continue;
       const x = i % w, y = (i / w) | 0;
       let k = 0;
       switch (pattern) {
-        case 0: k = Math.floor((x + y) / bw); break; // 斜条纹
-        case 1: k = Math.floor((x - y + 1000) / bw); break; // 反斜条纹
-        case 2: k = dist[i] + Math.floor(((angle(i) + Math.PI) / (2 * Math.PI)) * 8); break; // 一圈圈，分段错开
-        case 3: { // 不规则色块
+        case 0: k = Math.floor((x + y) / bw); break; // 宽斜纹
+        case 1: k = Math.floor(x / 4) + Math.floor(y / 2) + (Math.floor(y / 2) % 2 ? 0 : 1); break; // 砖墙
+        case 2: k = Math.floor((dist[i] - 1) / 2); break; // 两格一圈
+        case 3: { // 大色块
           let best = 0, bd = Infinity;
-          for (let s = 0; s < seeds.length; s++) { const d = (x - seeds[s][0]) ** 2 + (y - seeds[s][1]) ** 2; if (d < bd) { bd = d; best = s; } }
+          for (let t = 0; t < seeds.length; t++) { const d = (x - seeds[t][0]) ** 2 + (y - seeds[t][1]) ** 2; if (d < bd) { bd = d; best = t; } }
           k = seeds[best][2];
           break;
         }
-        case 4: { // 底色上撒 2×2 的点
-          const spot = (((x >> 1) * 7 + (y >> 1) * 13 + mix) % 5) === 0;
-          k = spot ? 1 + (((x >> 1) + (y >> 1)) % Math.max(1, N - 1)) : 0;
-          break;
-        }
-        default: k = Math.floor(x / 3) + Math.floor(y / 2) * (N > 2 ? 2 : 1); // 砖块
+        default: k = (((x >> 1) * 7 + (y >> 1) * 13 + mix) % 7) === 0 ? 1 : 0; // 深色底 + 稀疏的浅色点
       }
       cells[i] = rim[((k % N) + N) % N];
     }
@@ -210,6 +200,8 @@ function finishScene(pic: Picture, variant: Variant, widths: number[], seed: num
   const rd = maxW > 0 ? maxW + 1 : 2 + Math.floor(rand() * 2); // 第一圈墙的深度
   const maxD = Math.max(...dist);
   const ring = (r: number) => { for (let i = 0; i < n; i++) if (mask[i] && dist[i] === r) wall[i] = 1; };
+  /** 墙不压在图案上：图案那几格留着当"门"（拆掉才能过去） */
+  const clearArt = () => { for (let i = 0; i < n; i++) if (pic.art[i]) wall[i] = 0; };
   /** 能当门的墙：一边能通到外面（更浅），另一边是里面的空地 */
   const doorable = (i: number, inner: (j: number) => boolean, outer: (j: number) => boolean) => {
     const nb = neighbors4(i, w);
@@ -256,6 +248,7 @@ function finishScene(pic: Picture, variant: Variant, widths: number[], seed: num
     for (let i = 0; i < n; i++) {
       if (!mask[i] || dist[i] <= rd) continue;
       const x = i % w, y = (i / w) | 0;
+      if (pic.art[i]) continue;
       if (x === mx) { wall[i] = 1; if (y !== my) arms[y < my ? 0 : 1].push(i); }
       if (y === my) { wall[i] = 1; if (x !== mx) arms[x < mx ? 2 : 3].push(i); }
     }
@@ -298,9 +291,13 @@ function finishScene(pic: Picture, variant: Variant, widths: number[], seed: num
     }
   } else if (layout === 'contour') {
     // 沿图案轮廓围一圈：图案外面紧挨着它的格子变成墙
+    // 八邻域：斜着的地方也连成一条，不会是一格一格的台阶
     for (let i = 0; i < n; i++) {
       if (!mask[i] || pic.art[i] || band[i]) continue;
-      if (neighbors4(i, w).some((j) => mask[j] && pic.art[j])) wall[i] = 1;
+      const x = i % w;
+      const near = [i - w, i + w, x > 0 ? i - 1 : -1, x > 0 ? i - w - 1 : -1, x > 0 ? i + w - 1 : -1,
+        x < w - 1 ? i + 1 : -1, x < w - 1 ? i - w + 1 : -1, x < w - 1 ? i + w + 1 : -1];
+      if (near.some((j) => j >= 0 && j < n && mask[j] && pic.art[j])) wall[i] = 1;
     }
     const cands: number[] = [];
     for (let i = 0; i < n; i++) if (wall[i] && doorable(i, (j) => pic.art[j] === 1, (j) => !pic.art[j])) cands.push(i);
@@ -319,6 +316,7 @@ function finishScene(pic: Picture, variant: Variant, widths: number[], seed: num
     arcs(rd, k, base);
     arcs(rd + Math.max(3, Math.round((maxD - rd) * 0.4)), k, base + Math.PI / k);
   }
+  clearArt();
   // 封边：整条边都是墙
   if (variant.shape === 'square') {
     for (let x = 0; x < w; x++) {
@@ -348,7 +346,7 @@ function finishScene(pic: Picture, variant: Variant, widths: number[], seed: num
   };
 }
 
-/** 被墙完全封住的区域：在挨着外面的墙上打一个口（填旁边的颜色），直到所有格子都能从边缘走到 */
+/** 被墙完全封住的区域：从能走到的地方穿过最少的墙打一条通道（填旁边的颜色），直到所有格子都能从边缘走到 */
 function openSealed(cells: Int16Array, w: number) {
   const n = w * w;
   for (let guard = 0; guard < n; guard++) {
@@ -358,19 +356,28 @@ function openSealed(cells: Int16Array, w: number) {
       const x = i % w, y = (i / w) | 0;
       if (cells[i] !== WALL && (x === 0 || y === 0 || x === w - 1 || y === w - 1)) { reach[i] = 1; q.push(i); }
     }
-    while (q.length) {
-      const i = q.pop()!;
-      for (const j of neighbors4(i, w)) if (!reach[j] && cells[j] !== WALL) { reach[j] = 1; q.push(j); }
+    for (let h = 0; h < q.length; h++) for (const j of neighbors4(q[h], w)) if (!reach[j] && cells[j] !== WALL) { reach[j] = 1; q.push(j); }
+    let sealed = false;
+    for (let i = 0; i < n; i++) if (cells[i] !== WALL && !reach[i]) { sealed = true; break; }
+    if (!sealed) return;
+    // 只穿过墙的广度优先：找离能走到的地方最近的一块封住的格子
+    const from = new Int32Array(n).fill(-2);
+    const bq: number[] = [];
+    for (let i = 0; i < n; i++) if (reach[i]) { from[i] = -1; bq.push(i); }
+    let hit = -1;
+    for (let h = 0; h < bq.length && hit < 0; h++) {
+      for (const j of neighbors4(bq[h], w)) {
+        if (from[j] !== -2) continue;
+        from[j] = bq[h];
+        if (cells[j] !== WALL) { hit = j; break; }
+        bq.push(j);
+      }
     }
-    let hole = -1;
-    for (let i = 0; i < n && hole < 0; i++) {
-      if (cells[i] !== WALL) continue;
-      const nb = neighbors4(i, w).filter((j) => cells[j] !== WALL);
-      if (nb.some((j) => reach[j]) && nb.some((j) => !reach[j])) hole = i;
+    if (hit < 0) return;
+    for (let i = from[hit]; i >= 0 && cells[i] === WALL; i = from[i]) {
+      const color = neighbors4(i, w).map((j) => cells[j]).find((v) => v >= 0);
+      cells[i] = color ?? EMPTY;
     }
-    if (hole < 0) return;
-    const color = neighbors4(hole, w).map((j) => cells[j]).find((v) => v >= 0);
-    cells[hole] = color ?? EMPTY;
   }
 }
 
@@ -392,51 +399,86 @@ interface SceneOptions {
   variant: Variant;
 }
 
-export function composeScene(art: Art, { board: w, style, mirror, seed, id, variant }: SceneOptions): Composed {
-  const palette = PALETTES[id % PALETTES.length];
+// 背景色组：柔和、成套，和图案拉开对比。每组 3 种，用其中 2~3 种
+const BG_THEMES = [
+  ['#a7dcf2', '#e4f5fb', '#7fb8de', '#fff7e0'], // 天空
+  ['#b9e08a', '#eef7d8', '#86bf62', '#f6e7b4'], // 草地
+  ['#f4dfb0', '#a9dbe8', '#fff6e0', '#e3c088'], // 沙滩
+  ['#d9ccf0', '#f6e1ec', '#b6a3e0', '#fdf8ff'], // 薰衣草
+  ['#bfe8d6', '#f8e7a0', '#fffaf0', '#8fd0b6'], // 薄荷
+  ['#f9cfb3', '#fbefdf', '#eba987', '#fff9f2'], // 蜜桃
+  ['#c7d3ea', '#eef1f8', '#9cb2dc', '#f3e6cf'], // 黄昏
+  ['#f2c9cf', '#fdf0f2', '#e2a2ad', '#f7e9c6'], // 樱花
+];
+
+const lab = (hex: string) => rgbToLab(hexToRgb(hex));
+const darker = (hex: string, k: number) => { const [l, a, b] = lab(hex); return rgbToHex(labToRgb([l * k, a * 1.15, b * 1.15])); };
+
+/**
+ * 一张 emoji 放大居中，保留它原本的颜色；背景从一组柔和的颜色里挑（和图案的颜色拉开距离）；
+ * 外圈用比背景深一点的颜色。artAt(size) 返回按这个边长像素化的图。
+ */
+export function composeScene(artAt: (size: number) => Art, { board: w, style, mirror, seed, variant }: SceneOptions): Composed {
   const rand = rng(seed ^ 0x27d4eb2f);
   const widths = rimWidths(variant, rand);
-  // 图案画在外圈以内的矩形里；不是方形的画板再往里收一点，免得被外形切掉太多
   const extra = variant.shape === 'square' ? 0 : Math.round(w * 0.08);
   const x0 = widths[3] + extra, x1 = w - widths[1] - extra, y0 = widths[0] + extra, y1 = w - widths[2] - extra;
-  const rw = x1 - x0, rh = y1 - y0;
+  const side = Math.min(x1 - x0, y1 - y0);
+  const art = artAt(Math.max(12, Math.round(side * (0.84 + 0.12 * rand()))));
 
-  const ground = composeLevel({ size: 1, grid: Int16Array.of(-1), palette: [] }, { w, h: w, style, seed, nBg: 4 });
-  const artColors = art.palette.length;
-  const source = [...art.palette, ...ground.palette];
-  const cells = Int16Array.from(ground.cells, (color) => artColors + color);
-  const artMask = new Uint8Array(w * w);
-  const draw = (span: number, ox: number, oy: number, flip: boolean) => {
-    for (let y = 0; y < span; y++) for (let x = 0; x < span; x++) {
-      const srcX = Math.floor(x * art.size / span), srcY = Math.floor(y * art.size / span);
-      const color = art.grid[srcY * art.size + (flip ? art.size - 1 - srcX : srcX)];
-      const X = x0 + ox + x, Y = y0 + oy + y;
-      if (color >= 0 && X >= 0 && Y >= 0 && X < w && Y < w) { cells[Y * w + X] = color; artMask[Y * w + X] = 1; }
+  // 背景色：挑一组和图案颜色都离得够远的；组内两两也要分得开
+  const artLab = art.palette.map(lab);
+  const farFrom = (hex: string, others: string[], d: number) =>
+    artLab.every((p) => labDist(p, lab(hex)) >= d) && others.every((o) => labDist(lab(o), lab(hex)) >= d);
+  // 颜色总数尽量到 7：图案颜色少时背景多用一种
+  const want = style === 'solid' ? 2 : Math.max(2 + Math.floor(rand() * 2), Math.min(3, 6 - art.palette.length));
+  const pickFrom = (t: string[]) => { const out: string[] = []; for (const h of t) if (out.length < want && farFrom(h, out, 0.1)) out.push(h); return out; };
+  const tries = BG_THEMES.map((t) => ({ out: pickFrom(t), r: rand() })).sort((a, b) => b.out.length - a.out.length || a.r - b.r);
+  const bg = tries[0].out.length ? tries[0].out : [BG_THEMES[0][0]]; // 实在挑不出来：照用，由生成器的色差检查淘汰这张图
+  // 外圈的深色：背景主色压暗一些，和所有颜色都要分得开
+  let dark = darker(bg[0], 0.78);
+  for (const k of [0.7, 0.62, 0.55]) if (!farFrom(dark, bg, 0.1)) dark = darker(bg[0], k);
+  const palette = [...art.palette, ...bg];
+  const B = art.palette.length;
+  const rimColors = variant.rim === 'none' ? undefined : (palette.push(dark), [palette.length - 1, B + (bg.length > 1 ? 1 : 0)]);
+
+  // 背景图案：都是大块、安静的
+  const cells = new Int16Array(w * w);
+  const N = bg.length;
+  const seeds = Array.from({ length: Math.max(5, Math.round((w * w) / 90)) }, (_, k) => [rand() * w, rand() * w, k % N]);
+  const blob = Array.from({ length: 3 + Math.floor(rand() * 3) }, () => [rand() * w, rand() * w * 0.7, 2.5 + rand() * 3]);
+  const phase = rand() * 6.28, period = 10 + rand() * 8, bandH = 5 + Math.floor(rand() * 4);
+  const groundRows = Math.round(w * 0.2);
+  for (let y = 0; y < w; y++) for (let x = 0; x < w; x++) {
+    let k = 0;
+    switch (style) {
+      case 'ground': k = y >= w - groundRows ? N - 1 : N > 2 && blob.some(([bx, by, r]) => ((x - bx) / 1.7) ** 2 + (y - by) ** 2 < r * r) ? 1 : 0; break;
+      case 'bands': k = Math.floor((y + 2 * Math.sin(x / period * 6.28 + phase)) / bandH + 100) % N; break;
+      case 'stripes': k = Math.floor((x + y) / (bandH + 2)) % N; break;
+      case 'clouds': k = blob.some(([bx, by, r]) => ((x - bx) / 1.8) ** 2 + (y - by) ** 2 < r * r) ? N - 1 : 0; break;
+      case 'patches': {
+        let best = 0, bd = Infinity;
+        for (let t = 0; t < seeds.length; t++) { const d = (x - seeds[t][0]) ** 2 + (y - seeds[t][1]) ** 2; if (d < bd) { bd = d; best = t; } }
+        k = seeds[best][2];
+        break;
+      }
+      default: k = 0;
     }
-  };
-  const side = Math.min(rw, rh);
-  if (id % 3 === 0) {
-    const span = side - 4;
-    draw(span, Math.floor((rw - span) / 2), Math.floor((rh - span) / 2), mirror);
-  } else {
-    const small = Math.round(side * 0.44), main = Math.round(side * 0.73);
-    const a = id % 3 === 1;
-    draw(small, a ? rw - small : 0, a ? 2 : rh - small - 1, !mirror);
-    draw(main, a ? 0 : rw - main, a ? rh - main : 0, mirror);
+    cells[y * w + x] = B + k;
   }
 
-  // 换成这一关的色板：用得多的颜色先挑最接近的
-  const frequencies = Array<number>(source.length).fill(0);
-  for (const color of cells) frequencies[color]++;
-  const byUse = [...new Set(cells)].sort((a, b) => frequencies[b] - frequencies[a]);
-  const remap = new Map<number, number>();
-  const available = palette.map((hex, index) => ({ index, lab: rgbToLab(hexToRgb(hex)) }));
-  for (const color of byUse) {
-    const lab = rgbToLab(hexToRgb(source[color]));
-    if (!available.length) { remap.set(color, remap.get(byUse[0])!); continue; } // 颜色比色板多：并进最常用的颜色
-    available.sort((a, b) => labDist(a.lab, lab) - labDist(b.lab, lab));
-    remap.set(color, available.shift()!.index);
+  // 图案：放大居中（有地面时站在地面上），只画一张
+  const artMask = new Uint8Array(w * w);
+  const span = art.size;
+  const ox = x0 + Math.floor((x1 - x0 - span) / 2) + Math.round((rand() - 0.5) * 2);
+  const oy = style === 'ground'
+    ? Math.min(y1 - span, w - groundRows - span + Math.round(span * 0.12))
+    : y0 + Math.floor((y1 - y0 - span) / 2) + Math.round((rand() - 0.5) * 2);
+  for (let y = 0; y < span; y++) for (let x = 0; x < span; x++) {
+    const color = art.grid[y * span + (mirror ? span - 1 - x : x)];
+    const X = ox + x, Y = oy + y;
+    if (color >= 0 && X >= 0 && Y >= 0 && X < w && Y < w) { cells[Y * w + X] = color; artMask[Y * w + X] = 1; }
   }
-  const pic: Picture = { w, palette, cells: Int16Array.from(cells, (color) => remap.get(color)!), art: artMask, bgStyle: style };
+  const pic: Picture = { w, palette, cells, art: artMask, bgStyle: style, rim: rimColors };
   return finishScene(pic, variant, widths, seed);
 }
