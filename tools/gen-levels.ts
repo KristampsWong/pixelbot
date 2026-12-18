@@ -36,7 +36,7 @@ const COUNT = Math.max(1, Math.min(500, Number(argVal('--count') ?? 500)));
 const OUT = path.resolve(argVal('--out') ?? path.join(ROOT, 'public/levels.json'));
 const QUIET = argv.includes('--quiet');
 
-const SLOTS = Number(argVal('--slots') ?? 4);
+const SLOTS = Number(argVal('--slots') ?? 5);
 const COLUMNS = 4;
 const MAX_COLORS = 11;
 const REPEAT_GAP = 100;
