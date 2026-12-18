@@ -23,6 +23,7 @@ import { Game } from '../src/core/game.ts';
 import { encodeCells, validateLevel } from '../src/core/level.ts';
 import type { LevelData, LevelsFile, Tile } from '../src/core/types.ts';
 import { composeScene, minimumColorDistance, strawberryBasket } from './scene-boards.ts';
+import type { BoardShape, RimMode, Variant, WallLayout } from './scene-boards.ts';
 
 // ------------------------------------------------------------ 参数
 const argv = process.argv.slice(2);
@@ -226,6 +227,42 @@ interface Plan {
   styles: BgStyle[];
   links: number; // 绑定牌有几对
   hidden: number; // 隐藏牌比例
+  variant: Variant; // 墙型 / 画板外形 / 外圈 / 封边
+}
+
+// ------------------------------------------------------------ 画板变体：相邻两关不重复
+const LAYOUT_WEIGHT: Record<WallLayout, number> = { fortress: 1, double: 1, rooms: 1, comb: 0.8, pillars: 0.7, contour: 1.4, open: 1.2 };
+const SHAPE_WEIGHT: Record<BoardShape, number> = { square: 0, rounded: 1, circle: 1, octagon: 1, cross: 0.9, heart: 0.7, diamond: 0.8 };
+const RIM_WEIGHT: Record<RimMode, number> = { full: 1, partial: 1.1, none: 0.8 };
+const SEALS = [1, 2, 4, 8, 1 | 8, 1 | 2, 2 | 4, 4 | 8, 1 | 4, 2 | 8];
+const variantMemo: Variant[] = [];
+
+/**
+ * 每关的画板变体。按关号顺序确定（同一关永远一样），并且：
+ * - 墙型、外圈和上一关不同；
+ * - 方形画板约 40%，不会连着三关都是方形；不是方形时和上一关的形状也不同；
+ * - 方形画板约 40% 封住一两条边。
+ */
+function variantFor(id: number): Variant {
+  if (variantMemo[id]) return variantMemo[id];
+  let v: Variant;
+  if (id <= 1) v = { layout: 'fortress', shape: 'square', rim: 'full', seal: 0 };
+  else {
+    const prev = variantFor(id - 1), prev2 = id > 2 ? variantFor(id - 2) : null;
+    const rand = rng(hashStr(`variant:${id}`));
+    const pick = <T extends string>(weights: Record<T, number>, avoid: T[]): T => {
+      const keys = (Object.keys(weights) as T[]).filter((k) => !avoid.includes(k) && weights[k] > 0);
+      return pickWeighted(keys, keys.map((k) => weights[k]), rand);
+    };
+    const layout = pick(LAYOUT_WEIGHT, [prev.layout]);
+    const squareOk = !(prev.shape === 'square' && prev2?.shape === 'square');
+    const shape: BoardShape = squareOk && rand() < 0.4 ? 'square' : pick(SHAPE_WEIGHT, [prev.shape]);
+    const rim = pick(RIM_WEIGHT, [prev.rim]);
+    const seal = shape === 'square' && rand() < 0.4 ? SEALS[Math.floor(rand() * SEALS.length)] : 0;
+    v = { layout, shape, rim, seal };
+  }
+  variantMemo[id] = v;
+  return v;
 }
 
 // 全程同一难度：画板、绑定牌、隐藏牌都只是每关随机一点，不随关号增长
@@ -237,6 +274,7 @@ function planLevel(id: number): Plan {
     styles: ['ground', 'bands', 'stripes', 'checker', 'clouds', 'patches', 'rings'],
     links: randInt(rand, 1, 3),
     hidden: 0.2 + 0.15 * rand(),
+    variant: variantFor(id),
   };
 }
 
@@ -266,7 +304,7 @@ function tryBuild(item: PoolItem, plan: Plan, style: BgStyle, mirror: boolean, r
   const maxColors = randInt(rand, 4, 6);
   for (const mergeDist of [0.075, 0.05]) {
     const comp = composeScene(art(item, artSize, maxColors, mergeDist), {
-      board: plan.board, style, mirror, id: plan.id, seed: hashStr(`bg:${plan.id}:${item.e.short_name}`),
+      board: plan.board, style, mirror, id: plan.id, seed: hashStr(`bg:${plan.id}:${item.e.short_name}`), variant: plan.variant,
     });
     if (comp.palette.length >= plan.colorsLo && minimumColorDistance(comp.palette) >= 0.1) return comp;
   }
