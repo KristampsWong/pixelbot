@@ -536,12 +536,12 @@ export class Crew {
       // 从离入口近的那一侧绕到画板上方，再沿上沿走到入口所在列。
       const ex = st.wx(claim.entryX);
       const dir = ex < 0 ? -1 : 1;
-      const outerX = dir * (w / 2 + 1.25);
+      const outerX = dir * (w / 2 + 1 + Math.random() * 0.45);
       const topZ = st.wz(0) - 1.75, edgeZ = st.wz(0) - 1;
       p.push(outerX, 1.4, outerX, topZ, ex, topZ, ex, edgeZ);
     } else {
       const dir = claim.entrySide === 'left' ? -1 : 1;
-      const outerX = dir * (w / 2 + 1.25);
+      const outerX = dir * (w / 2 + 1 + Math.random() * 0.45); // 别都踩在同一条线上
       const entry = claim.path[0] ?? claim.cell;
       const z = st.wz(Math.floor(entry / w));
       // 先绕过底角，再沿画板外侧走到入口所在行。
@@ -561,16 +561,44 @@ export class Crew {
     return true;
   }
 
+  /**
+   * 抄近路：从现在的位置能直着走到更后面的路点，就跳过中间的，走斜线，不一格一格拐直角。
+   * 路点是引擎给的格子路线（只走上下左右），这里只改走法，拆哪块、先后顺序都不变。
+   */
+  private cutCorner(b: Bot, limit: number) {
+    const p = b.path, last = Math.min(limit, p.length / 2 - 1);
+    for (let k = 0; k < 6 && b.pi < last; k++) {
+      if (!this.openLine(b.x, b.z, p[b.pi * 2 + 2], p[b.pi * 2 + 3])) return;
+      b.pi++;
+    }
+  }
+  /** 两点之间直着走，机器人的身子会不会蹭到还在的方块、钥匙、木箱。画板外面都能走 */
+  private openLine(x0: number, z0: number, x1: number, z1: number): boolean {
+    const { w, h } = this.stage, vis = this.vis;
+    const dx = x1 - x0, dz = z1 - z0, d = Math.hypot(dx, dz);
+    if (d < 1e-4) return true;
+    const n = Math.ceil(d / 0.35), sx = (-dz / d) * 0.36, sz = (dx / d) * 0.36;
+    for (let i = 1; i <= n; i++) {
+      const x = x0 + (dx * i) / n, z = z0 + (dz * i) / n;
+      for (let side = -1; side <= 1; side++) {
+        const c = Math.floor(x + sx * side + w / 2), r = Math.floor(z + sz * side + h);
+        if (c >= 0 && r >= 0 && c < w && r < h && vis[r * w + c]) return false;
+      }
+    }
+    return true;
+  }
+
   /** 沿路点走，最多走到下标 limit 的路点；走完整条路返回 true */
   private moveAlong(b: Bot, dt: number, speed: number, limit: number): boolean {
     let step = speed * dt;
+    this.cutCorner(b, limit);
     const p = b.path, n = p.length / 2;
     while (step > 0 && b.pi < n && b.pi <= limit) {
       const px = p[b.pi * 2], pz = p[b.pi * 2 + 1];
       const dx = px - b.x, dz = pz - b.z;
       const d = Math.hypot(dx, dz);
       if (d < 1e-4) { b.pi++; continue; }
-      b.yaw = turn(b.yaw, Math.atan2(dx, dz), dt * 14);
+      b.yaw = turn(b.yaw, Math.atan2(dx, dz), dt * 10);
       if (d <= step) { b.x = px; b.z = pz; step -= d; b.pi++; } else { b.x += (dx / d) * step; b.z += (dz / d) * step; step = 0; }
     }
     return b.pi >= n;

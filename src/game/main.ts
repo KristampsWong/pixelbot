@@ -4,6 +4,7 @@ import type { LevelData, Tile } from '../core/types.ts';
 import { buildDevLevels, type SamplesFile } from './devLevels.ts';
 import { Stage } from './stage.ts';
 import { Crew } from './crew.ts';
+import { deep, vividPalette } from './color.ts';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const stageEl = $('stage'), tagsEl = $('tags'), trayEl = $('tray'), flyEl = $('fly');
@@ -11,7 +12,8 @@ const overlayEl = $('overlay'), pickerEl = $('picker'), gridEl = $('grid'), msgE
 const undoBtn = $<HTMLButtonElement>('undo'), speedBtn = $<HTMLButtonElement>('speed');
 
 const FLY_TIME = 0.32;
-const COLS_SHOWN = 3;
+/** 每列露出几排牌：竖屏 3 排；横屏右边高，放得下就多露几排（layoutTray） */
+let rowsShown = 3;
 
 // ---------------------------------------------------------------- 进度
 const PROGRESS_KEY = 'pixelbot.progress';
@@ -84,17 +86,19 @@ const seatEls = Array.from({ length: 5 }, () => {
   return el;
 });
 const SEAT_RIM = 4, SEAT_GAP = 14;
+let tileSize = { w: 0, h: 0, col: 0 }; // 牌都用完时没法量，用上次的
 /** 摆槽位格子：大小 = 牌区里的牌；牌区在下面时和 5 列一一对齐，在右边时在画板下方居中排开 */
 function placeTags() {
-  const r = stageEl.getBoundingClientRect(), tile = tileEls[0]?.[0];
-  if (!tile || !r.width) return;
-  const w = tile.offsetWidth, h = tile.offsetHeight, n = stage.slotCount;
+  const r = stageEl.getBoundingClientRect(), tile = tileEls.find((_, c) => shown[c].length)?.[0];
+  if (tile) tileSize = { w: tile.offsetWidth, h: tile.offsetHeight, col: colEls.find((el) => el.offsetWidth)!.offsetWidth };
+  if (!tileSize.w || !r.width) return;
+  const { w, h, col } = tileSize, n = stage.slotCount;
   stage.seatRoom = h + SEAT_RIM + SEAT_GAP + 10;
   stage.fit();
   const y = r.height - SEAT_GAP - SEAT_RIM - h / 2;
   const below = trayEl.getBoundingClientRect().top >= r.bottom - 2;
   const xs = Array.from({ length: 5 }, (_, v) => {
-    if (below && colEls.length === n && v < n) { const c = colEls[v].getBoundingClientRect(); return c.left + c.width / 2 - r.left; }
+    if (below) return r.width / 2 + (v - (n - 1) / 2) * (col + 12); // 和 5 列都在时一一对齐；牌列收拢后格子不动
     return r.width / 2 + (v - (n - 1) / 2) * Math.min(w * 1.28, (r.width - 24) / n);
   });
   stage.placeSlots(xs, y - h / 2);
@@ -257,8 +261,9 @@ function textColor(hex: string) {
 }
 function styleTile(el: HTMLElement, t: Tile) {
   const hex = game!.palette[t.color];
-  el.style.background = hex;
-  el.style.color = textColor(hex);
+  el.style.setProperty('--c', hex);
+  el.style.setProperty('--d', deep(hex));
+  el.style.setProperty('--dd', deep(hex, 0.62));
   const num = document.createElement('span');
   num.className = 'num';
   num.textContent = String(t.count);
@@ -293,10 +298,10 @@ function renderTray(revealCols: number[] = []) {
   tileEls.length = 0;
   cols.forEach((col, c) => {
     const el = document.createElement('div');
-    el.className = 'col';
+    el.className = col.length ? 'col' : 'col gone';
     el.dataset.col = String(c);
     const els: HTMLDivElement[] = [];
-    for (let k = 0; k < COLS_SHOWN; k++) {
+    for (let k = 0; k < rowsShown; k++) {
       const t = document.createElement('div');
       const tile = col[k];
       t.className = `tile ${k === 0 ? 'front' : `back b${k}`}`;
@@ -317,7 +322,7 @@ function renderTray(revealCols: number[] = []) {
         if (k === 0 && tile.link !== undefined && !groupReady(c)) {
           t.classList.add('locked');
           const p = findLinkPartner(c);
-          if (p && p.depth >= COLS_SHOWN) {
+          if (p && p.depth > 1) {
             const right = p.col > c;
             const hint = document.createElement('span');
             hint.className = `link-hint ${right ? 'right' : 'left'}`;
@@ -340,25 +345,37 @@ function renderTray(revealCols: number[] = []) {
     pickable.push(true);
   });
   refreshPickable(true);
-  measureTray();
+  measureTray(true);
 }
 
 /** 牌停稳后在牌区里的位置（中心点 + 大小） */
 const rest: Box[][] = [];
-const rowOpacity = (k: number) => (k === 0 ? 1 : k < COLS_SHOWN ? 0.78 : 0);
+const rowOpacity = (k: number) => (k < rowsShown ? 1 : 0);
 /** 整列往上滑：第 from 张起，每张从往后 n 张的位置滑到现在的位置 */
 interface Slide { from: number; n: number; t: number }
 const slides = new Map<number, Slide>();
+/** 有一列用完收起来时：其余各列从原来的 x 移到新的 x */
+let gather: { from: number[]; t: number } | null = null;
+const GATHER_TIME = 0.32;
 function slideCol(c: number, from: number, n: number) { slides.set(c, { from, n, t: 0 }); }
-function measureTray() {
+function measureTray(animate = false) {
   rest.length = 0;
   tileEls.forEach((els) => rest.push(els.map((el) => {
     let x = el.offsetWidth / 2, y = el.offsetHeight / 2;
     for (let n: HTMLElement | null = el; n && n !== trayEl; n = n.offsetParent as HTMLElement | null) { x += n.offsetLeft; y += n.offsetTop; }
     return { x, y, w: el.offsetWidth, h: el.offsetHeight };
   })));
+  const xs = rest.map((col, c) => (shown[c].length ? col[0].x : NaN));
+  const open = xs.filter((x) => !Number.isNaN(x)).length;
+  if (animate && lastXs.length === xs.length && open < lastXs.filter((x) => !Number.isNaN(x)).length) {
+    const e = gather ? gatherEase() : 1;
+    gather = { from: lastXs.map((x, c) => (gather && !Number.isNaN(gather.from[c]) ? gather.from[c] + (x - gather.from[c]) * e : x)), t: 0 };
+  } else if (!animate) gather = null;
+  lastXs = xs;
   poseTray();
 }
+let lastXs: number[] = [];
+function gatherEase() { return gather ? easeInOut(Math.min(1, gather.t / GATHER_TIME)) : 1; }
 /** 第 c 列第 k 张停稳后的位置；没显示出来的往下推算 */
 function restAt(c: number, k: number): Box {
   const r = rest[c], last = r.length - 1;
@@ -369,10 +386,15 @@ function poseTray() {
   if (!game || !rest.length) return;
   const now: Box[][] = rest.map((col, c) => col.map((r, k) => {
     const s = slides.get(c), el = tileEls[c][k];
-    if (!s || k < s.from || !shown[c][k]) { el.style.transform = ''; el.style.opacity = ''; return r; }
+    const dx = gather && !Number.isNaN(gather.from[c]) ? (gather.from[c] - r.x) * (1 - gatherEase()) : 0;
+    if (!s || k < s.from || !shown[c][k]) {
+      el.style.transform = dx ? `translateX(${dx.toFixed(1)}px)` : '';
+      el.style.opacity = '';
+      return dx ? { ...r, x: r.x + dx } : r;
+    }
     const e = easeInOut(Math.min(1, s.t / SLIDE_TIME)), a = restAt(c, k + s.n);
-    const box = { ...r, y: a.y + (r.y - a.y) * e };
-    el.style.transform = `translateY(${(box.y - r.y).toFixed(1)}px)`;
+    const box = { ...r, x: r.x + dx, y: a.y + (r.y - a.y) * e };
+    el.style.transform = `translate(${dx.toFixed(1)}px, ${(box.y - r.y).toFixed(1)}px)`;
     const o0 = rowOpacity(k + s.n);
     el.style.opacity = (o0 + (rowOpacity(k) - o0) * e).toFixed(2);
     return box;
@@ -380,22 +402,24 @@ function poseTray() {
   const groups = new Map<number, { c: number; k: number }[]>();
   shown.forEach((col, c) => col.forEach((t, k) => { if (t.link !== undefined) groups.set(t.link, [...(groups.get(t.link) ?? []), { c, k }]); }));
   for (const at of groups.values()) at.forEach(({ c, k }, i) => {
-    if (k >= COLS_SHOWN) return;
+    if (k >= rowsShown) return;
     const me = now[c][k];
     const ends = [at[i - 1], at[i + 1]].flatMap((o) => {
       if (!o) return [];
-      const other = o.k < COLS_SHOWN ? now[o.c][o.k] : restAt(o.c, o.k);
+      const other = o.k < rowsShown ? now[o.c][o.k] : restAt(o.c, o.k);
       const dx = other.x - me.x, dy = other.y - me.y;
       let m = meetAt(me, other);
-      // 另一张还没露出来：只伸出一小截，指着它的方向
-      if (o.k >= COLS_SHOWN) m = Math.min(1, me.w / 2 / (Math.abs(dx) || 1e-6), me.h / 2 / (Math.abs(dy) || 1e-6)) + (me.h * 0.22) / Math.hypot(dx, dy);
-      return [{ vx: dx * m, vy: dy * m, stub: o.k >= COLS_SHOWN }];
+      // 另一张还没露出来，或者隔得远（长杆子会压住别的牌）：只伸出一小截，指着它的方向
+      const far = o.k >= rowsShown || Math.abs(o.k - k) > 1;
+      if (far) m = Math.min(1, me.w / 2 / (Math.abs(dx) || 1e-6), me.h / 2 / (Math.abs(dy) || 1e-6)) + (me.h * 0.22) / Math.hypot(dx, dy);
+      return [{ vx: dx * m, vy: dy * m, stub: far }];
     });
     setArms(tileEls[c][k], ends, now[c][k].h * ARM);
   });
 }
 function updateTray(dt: number) {
-  if (!slides.size) return;
+  if (!slides.size && !gather) return;
+  if (gather) { gather.t += dt; if (gather.t >= GATHER_TIME) gather = null; }
   for (const [c, s] of slides) { s.t += dt; if (s.t >= SLIDE_TIME) slides.delete(c); }
   poseTray();
 }
@@ -601,6 +625,8 @@ function rebuild() {
   if (!game) return;
   clearPieces();
   slides.clear();
+  gather = null;
+  lastXs = [];
   stage.syncCubes((i) => game!.cell(i));
   crew.reset(game);
   shown = game.columns().map((col) => col.slice());
@@ -627,7 +653,7 @@ function doRestart() {
 
 function loadLevel(n: number) {
   n = Math.max(1, Math.min(levels.length, n));
-  const level = levels[n - 1];
+  const level = { ...levels[n - 1], palette: vividPalette(levels[n - 1].palette) };
   try {
     game = new Game(level);
   } catch (err) {
@@ -643,34 +669,9 @@ function loadLevel(n: number) {
   progress.maxUnlocked = Math.max(progress.maxUnlocked, n);
   saveProgress();
   $('levelName').textContent = `Level ${n}`;
-  showHints(level);
   clearCrateTags(); // 上一关的；rebuild 里按新关卡重建
   stage.setLevel(level.w, level.h, level.palette, level.slots || 5, level.crates, level.keys);
   rebuild();
-}
-
-// 第一次遇到新机关时，在画板上方提示一句怎么用；点一下关掉，之后不再出现
-const HINT_KEY = 'pixelbot.hints';
-const HINTS: { id: string; text: string; has: (l: LevelData) => boolean }[] = [
-  { id: 'key', text: '🔑 Clear the blocks next to a key to open the lock of the same color.', has: (l) => !!l.keys?.length },
-  { id: 'crate', text: '📦 A crate opens after robots carry away that many blocks of its color.', has: (l) => !!l.crates?.length },
-  { id: 'link', text: '🔗 Linked tiles go in together, and leave only when all of them are done.', has: (l) => !!l.linkHold },
-];
-const hintEl = $('hint');
-function showHints(level: LevelData) {
-  let seen: string[] = [];
-  try { seen = JSON.parse(localStorage.getItem(HINT_KEY) || '[]'); } catch { /* 没存过 */ }
-  const fresh = HINTS.filter((h) => h.has(level) && !seen.includes(h.id));
-  hintEl.hidden = !fresh.length;
-  hintEl.replaceChildren(...fresh.map((h) => { const p = document.createElement('p'); p.textContent = h.text; return p; }));
-  const ok = document.createElement('button');
-  ok.className = 'btn';
-  ok.textContent = 'Got it';
-  onTap(ok, () => {
-    hintEl.hidden = true;
-    try { localStorage.setItem(HINT_KEY, JSON.stringify([...seen, ...fresh.map((h) => h.id)])); } catch { /* 隐私模式 */ }
-  });
-  hintEl.append(ok);
 }
 
 async function loadLevels(): Promise<void> {
@@ -765,13 +766,37 @@ stage.renderer.domElement.addEventListener('webglcontextrestored', () => {
   console.warn('WebGL context restored');
 });
 
+/** 横屏：牌在右边那一块里尽量放大，再看高度放得下几排（3~5），把上下的空填匀。竖屏的大小由 CSS 定 */
+const landscape = matchMedia('(min-aspect-ratio: 6/5)');
+const TILE_RATIO = 0.94, MAX_TILE = 104, COLUMNS = 5; // 牌高 / 牌宽
+function layoutTray() {
+  let rows = 3;
+  if (landscape.matches) {
+    const cs = getComputedStyle(trayEl), px = (s: string) => parseFloat(s) || 0;
+    const w = trayEl.clientWidth - px(cs.paddingLeft) - px(cs.paddingRight), h = trayEl.clientHeight - px(cs.paddingTop) - px(cs.paddingBottom);
+    const minGap = Math.min(14, h * 0.03);
+    const t = Math.floor(Math.max(30, Math.min(MAX_TILE, (w - px(cs.columnGap) * (COLUMNS - 1)) / COLUMNS, (h - minGap * 2) / 3 / TILE_RATIO)));
+    const th = t * TILE_RATIO;
+    rows = Math.max(3, Math.min(5, Math.floor((h + minGap) / (th + minGap))));
+    trayEl.style.setProperty('--t', `${t}px`);
+    trayEl.style.setProperty('--gy', `${Math.min(t * 0.36, (h - rows * th) / (rows - 1)).toFixed(1)}px`);
+  } else { trayEl.style.removeProperty('--t'); trayEl.style.removeProperty('--gy'); }
+  if (rows === rowsShown) return;
+  rowsShown = rows;
+  slides.clear();
+  renderTray();
+}
 function resize() {
+  layoutTray();
   const r = stageEl.getBoundingClientRect();
   stage.resize(r.width, r.height);
   placeTags();
   measureTray();
+  if (game) draw(); // 改大小会清空画布，马上补画，免得闪一下
 }
-new ResizeObserver(resize).observe(stageEl);
+// 放到下一帧再排：排版会改牌区的高度，直接在回调里改，浏览器会报 ResizeObserver loop
+let resizeQueued = 0;
+new ResizeObserver(() => { clearTimeout(resizeQueued); resizeQueued = window.setTimeout(resize); }).observe(stageEl);
 
 // iPad：阻止双指缩放、双击放大和页面回弹（选关列表除外）
 document.addEventListener('gesturestart', (e) => e.preventDefault());

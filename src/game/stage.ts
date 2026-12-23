@@ -7,7 +7,7 @@ import type { Crate, Key } from '../core/types.ts';
 
 export const MAX_BOTS = 256;
 export const BOT_SCALE = 1.25;
-const BG = '#f4dcb8';
+const BG = '#fbdcae'; // 和 game.html 的 --bg 一样
 const POP_TIME = 0.45; // 木箱打开 / 钥匙被拿走的动画时长
 
 /** 画板上的木箱或钥匙 */
@@ -65,12 +65,12 @@ export class Stage {
 
     const scene = this.scene;
     scene.background = new THREE.Color(BG);
-    scene.add(new THREE.HemisphereLight(0xffffff, 0xc9a27a, 1.25));
-    const sun = new THREE.DirectionalLight(0xffffff, 1.7);
+    scene.add(new THREE.HemisphereLight(0xffffff, 0xd8b48c, 1.55));
+    const sun = new THREE.DirectionalLight(0xffffff, 2);
     sun.position.set(6, 14, 9);
     scene.add(sun);
 
-    const floor = new THREE.Mesh(new THREE.PlaneGeometry(600, 600), new THREE.MeshLambertMaterial({ color: BG }));
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(600, 600), new THREE.MeshBasicMaterial({ color: BG }));
     floor.rotation.x = -Math.PI / 2;
     floor.position.y = -0.02;
     scene.add(floor);
@@ -117,7 +117,7 @@ export class Stage {
       new THREE.CircleGeometry(0.3, 16).rotateX(-Math.PI / 2),
       new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.18, depthWrite: false }),
     );
-    this.carryMesh = inst(new RoundedBoxGeometry(0.4, 0.4, 0.4, 1, 0.06), new THREE.MeshLambertMaterial());
+    this.carryMesh = inst(new RoundedBoxGeometry(0.4, 0.4, 0.4, 1, 0.06), glossy(0.4));
     this.botMeshes = [this.tintMesh, this.fixedMesh, this.legL, this.legR, this.shadowMesh, this.carryMesh];
     const white = new THREE.Color(1, 1, 1);
     for (let k = 0; k < MAX_BOTS; k++) { this.tintMesh.setColorAt(k, white); this.carryMesh.setColorAt(k, white); }
@@ -140,8 +140,8 @@ export class Stage {
     if (sizeChanged) {
       // 换尺寸：旧网格的几何体 / 材质都要释放，否则每换一关显存就漏一点（iPad 上久玩会被系统回收 WebGL）
       if (this.cubeMesh) { this.scene.remove(this.cubeMesh); disposeMesh(this.cubeMesh); }
-      const cubeGeo = new RoundedBoxGeometry(0.94, 0.42, 0.94, 2, 0.09);
-      this.cubeMesh = new THREE.InstancedMesh(cubeGeo, new THREE.MeshLambertMaterial(), w * h);
+      const cubeGeo = new RoundedBoxGeometry(0.99, 0.42, 0.99, 2, 0.1);
+      this.cubeMesh = new THREE.InstancedMesh(cubeGeo, glossy(1), w * h);
       this.cubeMesh.frustumCulled = false;
       this.scene.add(this.cubeMesh);
       // 墙：比方块高一截的灰色石块，一眼能看出"拆不掉"
@@ -250,8 +250,6 @@ export class Stage {
     mesh.instanceMatrix.needsUpdate = true;
   }
 
-  /** 槽位底座颜色：-1 = 空 */
-
   resize(width: number, height: number) {
     this.viewW = Math.max(1, width);
     this.viewH = Math.max(1, height);
@@ -342,7 +340,7 @@ function crateModel(b: Crate, color: THREE.Color): THREE.Group {
 function keyModel(hex: string): THREE.Group {
   const g = new THREE.Group();
   const add = (geo: THREE.BufferGeometry, x: number, z: number) => {
-    const m = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color: hex, emissive: hex, emissiveIntensity: 0.25 }));
+    const m = new THREE.Mesh(geo, new THREE.MeshPhongMaterial({ color: hex, emissive: hex, emissiveIntensity: 0.25, specular: '#ffffff', shininess: 70 }));
     m.position.set(x, 0, z);
     g.add(m);
   };
@@ -351,6 +349,34 @@ function keyModel(hex: string): THREE.Group {
   add(new RoundedBoxGeometry(0.6, 0.34, 0.3, 2, 0.08), 0.4, 0.85);
   add(new RoundedBoxGeometry(0.6, 0.34, 0.3, 2, 0.08), 0.4, 1.35);
   return g;
+}
+
+/**
+ * 方块：顶面是平的，缝是同色的深色，只有右下角一个小白亮点（对照原版放大看过，别处不加光）。
+ * 亮点直接画在方块的固定位置上，不算真的反射：每块都一样亮，也不费性能。size = 方块边长。
+ */
+function glossy(size: number): THREE.MeshLambertMaterial {
+  const mat = new THREE.MeshLambertMaterial();
+  mat.customProgramCacheKey = () => `glossy${size}`;
+  mat.onBeforeCompile = (sh) => {
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vAt;\nvarying float vUp;')
+      .replace('#include <begin_vertex>', `#include <begin_vertex>\nvAt = position / ${size.toFixed(2)};\nvUp = normal.y;`);
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vAt;\nvarying float vUp;')
+      .replace('#include <opaque_fragment>', `
+        float up = smoothstep(0.5, 0.9, vUp);
+        float rim = smoothstep(0.41, 0.5, max(abs(vAt.x), abs(vAt.z)));
+        vec3 dark = outgoingLight * outgoingLight * 0.55 + outgoingLight * 0.2;
+        outgoingLight = mix(outgoingLight, dark, rim * 0.5);
+        // 原版只有右下角一个小亮点，别处都是平的
+        float r = length(vAt.xz - vec2(0.31, 0.29));
+        float aa = fwidth(r);
+        float dot1 = up * (1.0 - smoothstep(0.05 - aa * 0.5, 0.05 + aa, r));
+        outgoingLight = mix(outgoingLight, vec3(1.0), dot1 * 0.5);
+        #include <opaque_fragment>`);
+  };
+  return mat;
 }
 
 function disposeMesh(m: THREE.Mesh) {

@@ -9,11 +9,11 @@
   <meta name="apple-mobile-web-app-title" content="PixelBot" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="apple-touch-icon" href="/icons/icon-180.png" />
-  <meta name="theme-color" content="#f4dcb8" />
+  <meta name="theme-color" content="#fbdcae" />
   <title>PixelBot</title>
   <style>
     :root {
-      --bg: #f4dcb8; --ink: #4a2f1b; --cream: #fff8ee; --edge: #d9b98f; --tray: #ecc897; --accent: #ef7d4e;
+      --bg: #fbdcae; --ink: #4a2f1b; --cream: #fff8ee; --edge: #d9b98f; --tray: #f4c88c; --accent: #ef7d4e;
       --safe-t: env(safe-area-inset-top); --safe-b: env(safe-area-inset-bottom);
       --safe-l: env(safe-area-inset-left); --safe-r: env(safe-area-inset-right);
     }
@@ -43,39 +43,40 @@
     .seat { position: absolute; border-radius: 27%/29%; background: #fffaf0; box-shadow: inset 0 3px 6px rgba(74, 47, 27, .2), inset 0 0 0 1.5px rgba(74, 47, 27, .1); }
     .crate-tag { position: absolute; transform: translate(-50%, -50%); min-width: 20px; padding: 2px 10px 3px; border-radius: 999px;
       border: 3px solid #fff8ee; font-weight: 800; font-size: 20px; text-align: center; box-shadow: 0 3px 0 rgba(74, 47, 27, .45); }
-    #hint { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); z-index: 3; width: min(460px, calc(100% - 56px));
-      padding: 14px 18px 16px; border-radius: 20px; background: var(--cream); box-shadow: 0 4px 0 var(--edge), 0 10px 30px rgba(60, 35, 15, .25); text-align: center; }
-    #hint p { margin: 0 0 8px; font-size: 16px; line-height: 1.35; font-weight: 600; text-align: left; }
     #tray { background: var(--tray); border-radius: 26px 26px 0 0; box-shadow: inset 0 3px 0 rgba(255, 255, 255, .35);
       padding: 14px calc(14px + var(--safe-r)) calc(14px + var(--safe-b)) calc(14px + var(--safe-l));
       display: flex; justify-content: center; gap: 12px; position: relative;
-      --t: clamp(56px, 8vh, 104px); }
-    .col { flex: 1; max-width: 150px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
+      --t: min(clamp(56px, 8vh, 104px), (100vw - 76px) / 5); --gy: 12px; }
+    .col.gone { display: none; }
+    /* 每列固定占五分之一：有的列用完收起来以后，剩下的保持原来的大小和间距，往中间收拢 */
+    .col { flex: 0 1 calc((100% - 48px) / 5); max-width: 150px; display: flex; flex-direction: column; align-items: center; gap: var(--gy); }
     /* 牌：每一排都一样大、接近正方形；数字白字深色描边，放在什么颜色上都清楚 */
     .tile { position: relative; border-radius: 26%/28%; display: flex; align-items: center; justify-content: center;
       width: min(var(--t), 100%); height: calc(var(--t) * .94); font-size: calc(var(--t) * .42); font-weight: 800;
-      --side: inset 0 -.21em 0 rgba(0, 0, 0, .17), inset 0 2px 0 rgba(255, 255, 255, .35), inset 0 0 0 1.5px rgba(74, 47, 27, .16);
+      --c: #d9ccb8; --d: #b5a58c; --dd: #9c8c73; background: var(--c);
+      --side: inset 0 -.05em .04em var(--dd), inset 0 -.3em 0 var(--d); /* 面是平的，没有反光，只有下面一截厚边 */
       box-shadow: var(--side), 0 3px 0 rgba(74, 47, 27, .22); }
-    .tile .num { position: relative; z-index: 3; color: #fff; letter-spacing: .01em; --o: #3d2a1c;
+    .tile .num { position: relative; top: -.1em; z-index: 3; color: #fff; letter-spacing: .01em; --o: #3d2a1c;
       text-shadow: .07em 0 var(--o), -.07em 0 var(--o), 0 .07em var(--o), 0 -.07em var(--o), .05em .05em var(--o), -.05em .05em var(--o),
         .05em -.05em var(--o), -.05em -.05em var(--o), .025em .065em var(--o), -.025em .065em var(--o), .065em .025em var(--o), -.065em .025em var(--o), 0 .11em var(--o); }
     .tile.front { box-shadow: var(--side), 0 0 0 3px #fffaf0, 0 6px 0 rgba(74, 47, 27, .28); }
-    .tile.back { opacity: .78; }
-    .tile.empty { background: rgba(74, 47, 27, .07); box-shadow: inset 0 2px 5px rgba(74, 47, 27, .12); }
+    .tile.back { --side: inset 0 -.06em .06em var(--d); } /* 后面的牌只露面，几乎看不到厚边 */
+    .tile.back .num { opacity: .66; top: 0; }
+    .tile.empty { visibility: hidden; }
     /* 暂时点不了（槽位满等）：压平、略微变淡，但保留原色，仍看得出是什么颜色 */
     .tile.front.off { box-shadow: var(--side), 0 3px 0 rgba(74, 47, 27, .22); }
     .tile.front.press { transform: translateY(3px) scale(.97); }
     .tile.shake { animation: shake .3s; }
     /* 锁：不是牌，挡住后面的牌，拿到同色钥匙才消失 */
-    .tile.lock { background: rgba(74, 47, 27, .1) !important; box-shadow: inset 0 0 0 2px rgba(74, 47, 27, .14); opacity: 1 !important; }
+    .tile.lock { background: rgba(74, 47, 27, .1); box-shadow: inset 0 0 0 2px rgba(74, 47, 27, .14); }
     .tile.lock svg { height: 74%; filter: drop-shadow(0 3px 0 rgba(74, 47, 27, .35)); }
     /* 隐藏牌：问号，排到最前面时翻开 */
-    .tile.mystery { background: repeating-linear-gradient(135deg, #d9ccb8 0 7px, #cdbfa9 7px 14px) !important; color: #7d6a52 !important; }
+    .tile.mystery { background: repeating-linear-gradient(135deg, #d9ccb8 0 7px, #cdbfa9 7px 14px); }
     .tile.reveal { animation: reveal .42s ease-out; }
     @keyframes reveal { 0% { filter: brightness(.5) saturate(.3); } 60% { filter: brightness(1.25); } }
     /* 绑定牌：中间一个圆钮，伸出和牌同色的杆子，和另一张的杆子接上。数字在最上面 */
     .tile.linked { z-index: 1; }
-    .tile .arm, .tile .knob { position: absolute; left: 50%; top: 50%; pointer-events: none; background-color: inherit; }
+    .tile .arm, .tile .knob { position: absolute; left: 50%; top: 50%; pointer-events: none; background-color: var(--c); }
     /* 圆钮在下、杆子在上：杆子从圆钮里长出来，中间没有接缝。明暗左右对称，横着竖着斜着都一样 */
     .tile .knob { z-index: 1; border-radius: 50%; transform: translate(-50%, -50%);
       background-image: radial-gradient(circle, rgba(255, 255, 255, .2) 0, rgba(255, 255, 255, .08) 45%, rgba(0, 0, 0, .13) 100%); }
@@ -138,11 +139,11 @@
 
     /* 横屏 / 桌面：牌区放到右边 */
     @media (min-aspect-ratio: 6/5) {
-      #app { grid-template-columns: minmax(0, 1fr) clamp(300px, 34vw, 440px); grid-template-rows: auto minmax(0, 1fr); }
+      /* 右边牌区的宽度 = 画板用不到的宽度（画板大小由屏幕高度决定），最多 46% */
+      #app { grid-template-columns: minmax(0, 1fr) clamp(38vw, 100vw - (100vh - 60px) * .95, min(46vw, 620px)); grid-template-rows: auto minmax(0, 1fr); }
       #top { grid-column: 1 / 3; }
-      /* 横屏时牌区是右侧一整条：不要圆角，否则左上角会露出底下的背景色 */
-      #tray { border-radius: 0; box-shadow: inset 3px 0 0 rgba(255, 255, 255, .35); align-items: center; padding-bottom: calc(14px + var(--safe-b)); }
-      #tray { --t: clamp(48px, 10vh, 88px); }
+      /* 牌的大小、露几排由 layoutTray 按这块的实际大小算 */
+      #tray { margin: 4px calc(12px + var(--safe-r)) calc(12px + var(--safe-b)) 0; padding: 18px; border-radius: 26px; align-items: center; min-height: 0; }
     }
     @media (max-width: 520px) {
       .btn span { display: none; }
@@ -160,7 +161,7 @@
       <button id="levels" class="btn"><i>▦</i><span>Levels</span></button>
       <button id="speed" class="btn">1x</button>
     </header>
-    <div id="stage"><div id="tags"></div><div id="hint" hidden></div></div>
+    <div id="stage"><div id="tags"></div></div>
     <div id="tray"></div>
   </div>
   <div id="fly"></div>

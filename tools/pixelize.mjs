@@ -75,8 +75,11 @@ export function downsample(png, size) {
 
 // ------------------------------------------------------------ 第 2 步：压成 K 种颜色（k-means）+ 合并太像/太少的颜色
 export function quantize(pixels, { maxColors = 7, mergeDist = 0.075, minShare = 0.015, seed = 1 } = {}) {
-  const pts = [];
-  pixels.forEach((p, i) => { if (p.alpha >= 0.5) pts.push(i); });
+  const all = [];
+  pixels.forEach((p, i) => { if (p.alpha >= 0.5) all.push(i); });
+  // 找颜色时抽样就够准了，最后再给每个像素定颜色
+  const every = Math.max(1, Math.floor(all.length / 900));
+  const pts = all.filter((_, k) => k % every === 0);
   const labels = new Int16Array(pixels.length).fill(-1);
   if (pts.length === 0) return { labels, centers: [] };
   const rand = rng(seed);
@@ -90,8 +93,8 @@ export function quantize(pixels, { maxColors = 7, mergeDist = 0.075, minShare = 
     for (; pick < d2.length - 1 && r > d2[pick]; pick++) r -= d2[pick];
     centers.push(pixels[pts[pick]].lab.slice());
   }
-  const assign = () => {
-    for (const i of pts) {
+  const assign = (list = pts) => {
+    for (const i of list) {
       let best = 0, bd = Infinity;
       centers.forEach((c, k) => { const d = labDist(c, pixels[i].lab); if (d < bd) { bd = d; best = k; } });
       labels[i] = best;
@@ -129,6 +132,7 @@ export function quantize(pixels, { maxColors = 7, mergeDist = 0.075, minShare = 
   }
   assign();
   recenter();
+  assign(all);
   return { labels, centers };
 }
 
@@ -157,8 +161,23 @@ export function cleanup(labels, size) {
 /** 一张 emoji → { size, palette: hex[], grid: Int16Array(-1 = 透明) } */
 export function pixelizeEmoji(file, size, opts = {}) {
   const png = loadPng(file);
-  const px = downsample(png, size);
-  const { labels, centers } = quantize(px, opts);
+  // 先在大一倍的图上分好颜色，再让每一格里占得最多的颜色当这一格的颜色。
+  // 直接缩小会把相邻两种颜色搅成灰扑扑的中间色，边缘发脏。
+  const fine = size * 2;
+  const px = downsample(png, fine);
+  const { labels: small, centers } = quantize(px, opts);
+  const labels = new Int16Array(size * size).fill(-1);
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const votes = new Array(centers.length).fill(0);
+    let solid = 0;
+    for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) {
+      const v = small[(y * 2 + dy) * fine + x * 2 + dx];
+      if (v < 0) continue;
+      solid++;
+      votes[v] += centers[v][0] < 0.45 ? 1.4 : 1; // 深色细线（眼睛、轮廓）多算一点，免得被吃掉
+    }
+    if (solid >= 2) labels[y * size + x] = votes.indexOf(Math.max(...votes));
+  }
   cleanup(labels, size);
   // 去掉清理后已经没有像素的颜色，重新编号
   const used = [...new Set(labels)].filter((v) => v >= 0).sort((a, b) => a - b);

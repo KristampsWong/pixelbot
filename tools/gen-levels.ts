@@ -1,11 +1,11 @@
-// 离线关卡生成器：node tools/gen-levels.ts [--count N] [--out path] [--quiet]
+// 离线关卡生成器：node tools/gen-levels.ts [--count N] [--out path] [--quiet] [--boards]
 // 输出 public/levels.json（LevelsFile，500 关，id 1..500）。输出是确定的：同样的代码 + 同样的求解器 → 同样的文件。
 //
 // 流程（每一关）：
-//   1. 关卡规划（planLevel）：正方形画板 32–36、没有石墙、7–9 色，500 关全程同一个难度目标（不做从易到难）。
+//   1. 关卡规划（planLevel）：正方形画板 32–36、没有石墙、6–9 色，500 关全程同一个难度目标（不做从易到难）。
 //   2. 选图（Picker）：从 emoji 素材池挑一张颜色数合适、和最近 15 关不像的图；约 13% 的关卡重用
 //      ≥100 关之前用过一次的好图，并换背景样式 + 镜像。
-//   3. 组装画板（scene-boards.ts）：主体 + 外圈图案；再放锁的钥匙和木箱（placeObstacles）。
+//   3. 组装画板（scene-boards.ts）：大图案（深色描边）+ 天空、草地这样的简单场景；再放锁的钥匙和木箱（placeObstacles）。
 //   4. 自然顺序（naturalOrder）：用规则引擎模拟一个理想玩家，牌的大小 ≤ 现在能拆的量，按这个顺序 1 个槽位就能过。
 //      牌大小混搭（1~50），分到 5 列，加锁和绑定牌（2~3 张，整组一起腾出槽位，linkHold）。
 //   5. 从自然顺序出发一步步换牌搜索（searchOrder），直到前半局、后半局都会卡人（GOAL），并且 solve() 证明有解。
@@ -24,7 +24,6 @@ import { solve } from '../src/core/solver.ts';
 import { crateCells, encodeCells, validateLevel } from '../src/core/level.ts';
 import type { Crate, Key, LevelData, LevelsFile, Tile } from '../src/core/types.ts';
 import { composeScene, minimumColorDistance } from './scene-boards.ts';
-import type { RimMode, Variant } from './scene-boards.ts';
 
 // ------------------------------------------------------------ 参数
 const argv = process.argv.slice(2);
@@ -34,6 +33,7 @@ const argVal = (name: string): string | undefined => {
 };
 const COUNT = Math.max(1, Math.min(500, Number(argVal('--count') ?? 500)));
 const OUT = path.resolve(argVal('--out') ?? path.join(ROOT, 'public/levels.json'));
+const BOARDS_ONLY = argv.includes('--boards'); // 只看图案：不放机关、不搜牌序，几秒钟出结果
 const QUIET = argv.includes('--quiet');
 
 /**
@@ -307,7 +307,6 @@ interface Plan {
   keys: number; // 几把锁和钥匙
   crates: number; // 几个木箱
   hidden: number; // 隐藏牌比例
-  variant: Variant; // 墙型 / 画板外形 / 外圈 / 封边
 }
 
 /** 前 10 关的 [锁, 木箱] 数：先各出现一次，再叠着来；之后每关从 LATER_OBSTACLES 里挑，和上一关不同 */
@@ -324,30 +323,22 @@ function obstaclesFor(id: number): number[] {
   return LATER_OBSTACLES[obstacleMemo[id]];
 }
 
-/** 画板一律是完整的正方形，没有石墙；外圈和相邻的关不总一样 */
-function variantFor(id: number): Variant {
-  const rand = rng(hashStr(`variant:${id}`));
-  const rims: RimMode[] = ['none', 'full', 'partial'];
-  return { layout: 'none', shape: 'square', rim: rims[(id + (rand() < 0.5 ? 1 : 0)) % 3], seal: 0 };
-}
-
 // 全程同一难度：画板、绑定牌、隐藏牌都只是每关随机一点，不随关号增长
 function planLevel(id: number): Plan {
   const rand = rng(hashStr(`plan:${id}`));
   const board = id === 1 ? 36 : 32 + 2 * randInt(rand, 0, 2);
   return {
-    id, board, colorsLo: 7, colorsHi: 9, maxTile: MAX_TILE,
+    id, board, colorsLo: 6, colorsHi: 9, maxTile: MAX_TILE,
     styles: ['ground', 'bands', 'stripes', 'clouds', 'patches', 'solid'],
     links: randInt(rand, LINKS[0], LINKS[1]),
     triples: randInt(rand, 1, 2),
     keys: obstaclesFor(id)[0],
     crates: obstaclesFor(id)[1],
     hidden: 0.2 + 0.15 * rand(),
-    variant: variantFor(id),
   };
 }
 
-const STYLE_WEIGHT: Record<BgStyle, number> = { solid: 0.6, ground: 1.4, bands: 1.2, stripes: 0.8, checker: 0, clouds: 1.3, patches: 1.2, rings: 0 };
+const STYLE_WEIGHT: Record<BgStyle, number> = { solid: 0.4, ground: 1.6, bands: 1.1, stripes: 1.1, checker: 0, clouds: 1.2, patches: 1, rings: 0 };
 const CAT_QUALITY: Record<string, number> = {
   'Animals & Nature': 1, 'Food & Drink': 1, Activities: 0.85, 'Travel & Places': 0.8, Objects: 0.7, 'Smileys & Emotion': 0.3, Symbols: 0.4,
 };
@@ -374,7 +365,7 @@ function tryBuild(item: PoolItem, plan: Plan, style: BgStyle, mirror: boolean, r
   const maxColors = randInt(rand, 5, 7);
   for (const mergeDist of [0.085, 0.1]) {
     const comp = composeScene((size) => art(item, size, maxColors, mergeDist), {
-      board: plan.board, style, mirror, id: plan.id, seed: hashStr(`bg:${plan.id}:${item.e.short_name}`), variant: plan.variant,
+      board: plan.board, style, mirror, seed: hashStr(`bg:${plan.id}:${item.e.short_name}`),
     });
     const k = comp.palette.length;
     const md = minimumColorDistance(comp.palette);
@@ -400,9 +391,11 @@ class Picker {
       const item = this.items.find(({ e }) => e.short_name === 'strawberry');
       if (!item) throw new Error('缺少草莓素材记录');
       // 第 1 关固定用草莓，和别的关一样组装
-      const comp = tryBuild(item, plan, 'clouds', false, rng(hashStr('pick:1')));
-      if (!comp) throw new Error('第 1 关草莓做不出合适的画板');
-      return this.commit(plan, { item, comp, style: 'clouds', mirror: false, repeat: false });
+      for (const style of plan.styles) {
+        const comp = tryBuild(item, plan, style, false, rng(hashStr('pick:1')));
+        if (comp) return this.commit(plan, { item, comp, style, mirror: false, repeat: false });
+      }
+      throw new Error('第 1 关草莓做不出合适的画板');
     }
     const nearby = this.recent.filter((r) => Math.abs(plan.id - r.id) <= 15);
     const tooClose = (item: PoolItem) => nearby.some((r) =>
@@ -585,6 +578,10 @@ function makeOrder({ plan, comp, name }: OrderJob, stats: Stats): Made | null {
     id: plan.id, name, w: comp.w, h: comp.h, palette: comp.palette, cells: encodeCells(comp.cells), slots: SLOTS,
     linkHold: true,
   };
+  if (BOARDS_ONLY) {
+    const rand = rng(hashStr(`boards:${plan.id}`));
+    return { level: { ...base, columns: dealColumns(naturalOrder(base, rand), rand), difficulty: 0.5 }, tries: 0, late: 0 };
+  }
   return searchOrder(plan, base, stats);
 }
 
