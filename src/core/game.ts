@@ -9,11 +9,14 @@
 // - 槽位上的牌派机器人去拆同色的、露出来的方块，每派一个（claim）数量减 1。数量减到 0 时槽位立刻空出来，
 //   已经派出去的机器人照常完成。
 // - 已认领（claim）但还没拿起（pickup）的方块：仍然挡路、不能被别人认领。拿起之后才变空。
+// - 绑定牌 + level.linkHold：先减到 0 的那张继续占着槽位（remaining = 0），等整组都减到 0，槽位一起空出来。
+// - 钥匙（level.keys）：像墙一样挡路；旁边有能走到的空格时就拿到，格子变空，牌列里同编号的锁（不管排在第几个）消失。
+// - 木箱（level.crates）：盖住的方块不算露出来、不能走；这种颜色从开局起一共拿起 need 块后打开。
 // - 赢：所有方块都拆完。
 // - 输：所有槽位都满、没有机器人在路上（inFlight = 0）、并且没有一个槽位能认领到方块。
 //   （可达性只增不减：拆方块只会让更多方块露出来，所以只要还有机器人在路上就还不算输。）
 import type { LevelData, Tile } from './types.ts';
-import { decodeCells, EMPTY } from './level.ts';
+import { crateCells, decodeCells, EMPTY } from './level.ts';
 
 export type Status = 'playing' | 'won' | 'lost';
 export type EntrySide = 'bottom' | 'left' | 'right' | 'top';
@@ -30,7 +33,8 @@ export function entrySide(cell: number, w: number, h: number): EntrySide | null 
 export interface SlotState {
   color: number;
   total: number; // 这张牌原本的数量
-  remaining: number; // 还没认领的数量（> 0；到 0 时槽位变成 null）
+  remaining: number; // 还没认领的数量（到 0 时槽位变成 null；linkHold 的绑定牌会停在 0 等另一张）
+  link?: number; // linkHold 关卡里的绑定牌才有：同编号的两个槽位一起腾空
 }
 
 /** 一次认领的结果：机器人要去拆哪块、站在哪、怎么走 */
@@ -45,6 +49,8 @@ export interface Claim {
   entrySide: EntrySide;
   /** 从入口格到站立格（含两端）的格子序列；stand = -1 时为空数组。回程把它倒过来走 */
   path: number[];
+  /** settleClaims 才有：拿起这一块之后拿到了哪几把钥匙 */
+  keys?: number[];
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -94,6 +100,13 @@ export class Game {
   private _cols!: Tile[][];
   private _slots!: (SlotState | null)[];
   private _remaining!: number;
+  private _total!: Int32Array; // 开局时每种颜色有多少块
+  private _left!: Int32Array; // 现在每种颜色还剩多少块（含已认领未拿起的）
+  private _cover!: Uint8Array; // 1 = 被还没打开的木箱盖着
+  private _keyAt!: Int8Array; // 格子上是第几把钥匙（没拿到的）；-1 = 没有
+  private _keyHits: number[] = []; // 刚刚够得着、还没处理的钥匙
+  private _keysGot: number[] = []; // 最近一次 pickup 拿到的钥匙
+  private _linkSize!: Map<number, number>; // 每组绑定牌有几张
   private _inFlight!: number;
   private _history!: Snapshot[];
 
@@ -119,6 +132,13 @@ export class Game {
     let maxColor = level.palette.length;
     for (const col of level.columns) for (const t of col) if (t.color + 1 > maxColor) maxColor = t.color + 1;
     for (let i = 0; i < n; i++) if (this._cells[i] + 1 > maxColor) maxColor = this._cells[i] + 1;
+    this._total = new Int32Array(maxColor);
+    this._left = new Int32Array(maxColor);
+    for (let i = 0; i < n; i++) if (this._cells[i] >= 0) this._total[this._cells[i]]++;
+    this._cover = new Uint8Array(n);
+    this._keyAt = new Int8Array(n).fill(-1);
+    this._linkSize = new Map();
+    for (const t of level.columns.flat()) if (t.link !== undefined) this._linkSize.set(t.link, (this._linkSize.get(t.link) ?? 0) + 1);
     this._exp = [];
     for (let c = 0; c < maxColor; c++) this._exp.push([]);
     this._cols = level.columns.map((c) => c.slice());
@@ -128,20 +148,48 @@ export class Game {
     this._rebuild();
   }
 
-  /** 从 _cells / _reserved 重新算代价场、露出状态、剩余块数 */
+  /** 从 _cells / _reserved 重新算剩余块数、木箱、钥匙、代价场、露出状态 */
   private _rebuild() {
     const cells = this._cells;
     this._seen.fill(0);
     this._expPos.fill(-1);
     for (const e of this._exp) e.length = 0;
     this._remaining = 0;
+    this._left.fill(0);
+    for (let i = 0; i < cells.length; i++) if (cells[i] >= 0) { this._remaining++; this._left[cells[i]]++; }
+    this._cover.fill(0);
+    this.level.crates?.forEach((b, k) => { if (this.crateLeft(k) > 0) for (const c of crateCells(b, this.w)) this._cover[c] = 1; });
+    // 钥匙的格子还是墙（-2）= 还没拿到
+    this._keyAt.fill(-1);
+    this._keyHits.length = 0;
+    this.level.keys?.forEach((key, k) => { for (const c of key.cells) if (cells[c] !== EMPTY) this._keyAt[c] = k; });
     this._fillDistances(this._D, this._off);
     for (let i = 0; i < cells.length; i++) {
       if (cells[i] >= 0) {
-        this._remaining++;
         if (this._off[i] !== INF) this._markSeen(i);
       } else if (this._D[i] !== INF) this._seeAround(i);
     }
+    this._takeKeys();
+  }
+
+  /** 拿走够得着的钥匙：格子变空、锁消失；空出来的格子可能又露出新的方块或钥匙 */
+  private _takeKeys() {
+    while (this._keyHits.length) {
+      const k = this._keyHits.pop()!;
+      const cells = this.level.keys![k].cells;
+      if (this._keyAt[cells[0]] !== k) continue;
+      for (const c of cells) { this._keyAt[c] = -1; this._cells[c] = EMPTY; }
+      this._cols = this._cols.map((col) => (col.some((t) => t.lock === k) ? col.filter((t) => t.lock !== k) : col));
+      this._keysGot.push(k);
+      // 至少有一格挨着能走到的地方；从它开始向其余几格松弛
+      for (const c of cells) if (this._reachable(c)) this._open(c);
+    }
+  }
+  /** 空格子 c 是入口，或者旁边有能走到的空格 */
+  private _reachable(c: number): boolean {
+    if (this._off[c] !== INF) return true;
+    for (const j of this._neighbors(c)) if (j >= 0 && j < this._cells.length && this._D[j] !== INF) return true;
+    return false;
   }
 
   private _entryCosts(hint: number): Float64Array {
@@ -193,7 +241,7 @@ export class Game {
   }
 
   private _markSeen(i: number) {
-    if (this._seen[i]) return;
+    if (this._seen[i] || this._cover[i]) return;
     this._seen[i] = 1;
     if (!this._reserved[i]) {
       const list = this._exp[this._cells[i]];
@@ -211,6 +259,10 @@ export class Game {
     if (x > 0 && cells[i - 1] >= 0 && !seen[i - 1]) this._markSeen(i - 1);
     if (x < w - 1 && cells[i + 1] >= 0 && !seen[i + 1]) this._markSeen(i + 1);
     if (i + w < cells.length && cells[i + w] >= 0 && !seen[i + w]) this._markSeen(i + w);
+    if (this.level.keys) {
+      const keyAt = this._keyAt;
+      for (const j of [i - w, x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i + w]) if (j >= 0 && j < cells.length && keyAt[j] >= 0) this._keyHits.push(keyAt[j]);
+    }
   }
 
   /** 格子 cell 刚空出来（它一定可达）：算它的代价，再向外松弛（代价只会变小），顺便标记新露出的块 */
@@ -250,6 +302,15 @@ export class Game {
   }
   /** 还剩多少块方块没拿起（含已认领未拿起的） */
   remainingBlocks(): number { return this._remaining; }
+  /** 第 k 个木箱还差几块才开；0 = 已经开了 */
+  crateLeft(k: number): number {
+    const b = this.level.crates![k];
+    return Math.max(0, b.need - (this._total[b.color] - this._left[b.color]));
+  }
+  /** 被还没打开的木箱盖着 */
+  isCovered(i: number): boolean { return this._cover[i] === 1; }
+  /** 第 k 把钥匙还在画板上 */
+  keyWaiting(k: number): boolean { return this._keyAt[this.level.keys![k].cells[0]] === k; }
   /** 正在路上的机器人数（已认领、未拿起） */
   inFlight(): number { return this._inFlight; }
 
@@ -265,19 +326,27 @@ export class Game {
   }
 
   /**
-   * 点这一列会带走哪几列的牌（从左到右）：普通牌 = [col]；绑定牌 = [左列, 右列]。
-   * 绑定牌的另一张还没排到最前面时返回 null（锁住）。列为空也返回 null。
+   * 点这一列会带走哪几列的牌（从左到右，一张一项）：普通牌 = [col]；左右绑定 = [左列, 右列]；上下绑定 = [col, col]。
+   * 绑定牌还有同组的没排到前面时返回 null。列为空、最前面是锁也返回 null。
    */
   pickGroup(col: number): number[] | null {
     const c = this._cols[col];
     if (!c || c.length === 0) return null;
+    if (c[0].lock !== undefined) return null;
     const link = c[0].link;
     if (link === undefined) return [col];
-    for (const o of [col - 1, col + 1]) {
+    const out: number[] = [];
+    for (let o = 0; o < this._cols.length; o++) {
       const oc = this._cols[o];
-      if (oc && oc.length > 0 && oc[0].link === link) return o < col ? [o, col] : [col, o];
+      for (let k = 0; k < oc.length && oc[k].link === link; k++) out.push(o);
     }
-    return null;
+    return out.length === this._linkSize.get(link) ? out : null;
+  }
+
+  /** pickGroup 对应的牌；不能点时返回 null */
+  groupTiles(col: number): Tile[] | null {
+    const g = this.pickGroup(col);
+    return g && g.map((c, k) => this._cols[c][k - g.indexOf(c)]);
   }
 
   private _freeCount(): number {
@@ -294,12 +363,12 @@ export class Game {
     return this.status() === 'playing';
   }
 
-  /** 把这一列最前面的牌放进第一个空槽位，返回槽位下标（绑定牌会两张一起放，见 pickAll）。不合法时抛错。调用前自动存一个撤销快照 */
+  /** 把这一列最前面的牌放进第一个空槽位，返回槽位下标（绑定牌会整组一起放，见 pickAll）。不合法时抛错。调用前自动存一个撤销快照 */
   pick(col: number): number {
     return this.pickAll(col).find((p) => p.col === col)!.slot;
   }
 
-  /** 和 pick 一样，但返回这次放进槽位的所有牌（绑定牌是两张，左边那张先放） */
+  /** 和 pick 一样，但返回这次放进槽位的所有牌（绑定牌是整组，左边的、前面的先放） */
   pickAll(col: number): { col: number; slot: number; tile: Tile }[] {
     if (!this.canPick(col)) throw new Error(`不能点第 ${col} 列`);
     if (this.recordUndo) this._history.push(this._snapshot());
@@ -308,6 +377,7 @@ export class Game {
       const tile = this._cols[c].shift()!;
       const slot = this._freeSlot();
       this._slots[slot] = { color: tile.color, total: tile.count, remaining: tile.count };
+      if (this.level.linkHold && tile.link !== undefined) this._slots[slot]!.link = tile.link;
       out.push({ col: c, slot, tile });
     }
     return out;
@@ -316,7 +386,7 @@ export class Game {
   /** 这个槽位现在能不能认领到方块 */
   canClaim(slot: number): boolean {
     const s = this._slots[slot];
-    return !!s && this._exp[s.color].length > 0;
+    return !!s && s.remaining > 0 && this._exp[s.color].length > 0;
   }
 
   /**
@@ -325,7 +395,7 @@ export class Game {
    */
   claim(slot: number, hintX?: number): Claim | null {
     const s = this._slots[slot];
-    if (!s || this._exp[s.color].length === 0) return null;
+    if (!s || !this.canClaim(slot)) return null;
     const w = this.w, center = (w - 1) / 2;
     let D = this._D, off = this._off;
     if (hintX !== undefined && Number.isFinite(hintX) && hintX !== center) {
@@ -396,18 +466,31 @@ export class Game {
     this._expPos[cell] = -1;
     this._inFlight++;
     s.remaining--;
-    if (s.remaining <= 0) this._slots[slot] = null;
+    if (s.remaining > 0) return;
+    if (s.link === undefined) { this._slots[slot] = null; return; }
+    // 同组还有没拆完的：继续占位
+    if (this._slots.some((o) => o !== null && o.link === s.link && o.remaining > 0)) return;
+    for (let k = 0; k < this._slots.length; k++) if (this._slots[k]?.link === s.link) this._slots[k] = null;
   }
 
   /** 机器人拿起方块：格子变空、重新计算可达性、inFlight 减 1。只能对已认领的格子调用 */
   pickup(cell: number): void {
     if (!this._reserved[cell]) throw new Error(`格子 ${cell} 没有被认领`);
+    const color = this._cells[cell];
     this._reserved[cell] = 0;
     this._cells[cell] = -1;
     this._remaining--;
+    this._left[color]--;
     this._inFlight--;
+    this._keysGot.length = 0;
     // 被认领的块一定是露出来的，所以它变空后一定可达
     this._open(cell);
+    if (this._keyHits.length) this._takeKeys();
+    const crates = this.level.crates;
+    if (!crates) return;
+    for (const b of crates) {
+      if (b.color === color && this._total[color] - this._left[color] === b.need) { this._rebuild(); break; }
+    }
   }
 
   status(): Status {
@@ -418,10 +501,10 @@ export class Game {
     for (let i = 0; i < s.length; i++) {
       const sl = s[i];
       if (sl === null) free = true;
-      else if (this._exp[sl.color].length > 0) return 'playing';
+      else if (sl.remaining > 0 && this._exp[sl.color].length > 0) return 'playing';
     }
     if (!free) return 'lost';
-    // 有空槽位：还有没有能点的牌（绑定牌要 2 个空槽位、另一张也要在最前面）
+    // 有空槽位：还有没有能点的牌（绑定牌要够整组用的空槽位）
     const nFree = this._freeCount();
     for (let c = 0; c < this._cols.length; c++) {
       const g = this.pickGroup(c);
@@ -473,7 +556,7 @@ export class Game {
       progress = false;
       for (let s = 0; s < slots.length; s++) {
         const sl = slots[s];
-        if (sl === null || this._exp[sl.color].length === 0) continue;
+        if (sl === null || sl.remaining === 0 || this._exp[sl.color].length === 0) continue;
         const cell = this._pickTarget(sl.color);
         this._reserve(s, cell);
         this.pickup(cell);
@@ -495,9 +578,10 @@ export class Game {
       progress = false;
       for (let s = 0; s < slots.length; s++) {
         const sl = slots[s];
-        if (sl === null || this._exp[sl.color].length === 0) continue;
+        if (sl === null || sl.remaining === 0 || this._exp[sl.color].length === 0) continue;
         const c = this.claim(s)!;
         this.pickup(c.cell);
+        if (this._keysGot.length) c.keys = this._keysGot.slice();
         out.push(c);
         progress = true;
       }
@@ -524,6 +608,13 @@ export class Game {
     g._cols = this._cols.map((c) => c.slice());
     g._slots = this._slots.map((s) => (s ? { ...s } : null));
     g._remaining = this._remaining;
+    g._total = this._total;
+    g._left = this._left.slice();
+    g._cover = this._cover.slice();
+    g._keyAt = this._keyAt.slice();
+    g._keyHits = [];
+    g._keysGot = [];
+    g._linkSize = this._linkSize;
     g._inFlight = this._inFlight;
     g._history = [];
     return g;
@@ -534,9 +625,9 @@ export class Game {
     let k = '';
     for (const c of this._cols) k += c.length + ',';
     k += '|';
-    for (const s of this._slots) k += s ? s.color + ':' + s.remaining + ',' : '-,';
+    for (const s of this._slots) k += s ? s.color + ':' + s.remaining + (s.link === undefined ? ',' : `~${s.link},`) : '-,';
     k += '|';
-    // 画板：每格 1 位（空 / 非空），6 位一个字符。格子颜色是固定的，所以这样就够了
+    // 画板：每格 1 位（空 / 非空），6 位一个字符。格子颜色是固定的，所以这样就够了（木箱、钥匙的状态由剩下的方块决定）
     const cells = this._cells;
     const n = cells.length;
     const codes: number[] = [];

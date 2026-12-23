@@ -62,7 +62,7 @@ function keyOf(g: Game, ctx: Ctx): string {
   let k = '';
   for (const c of g.columns()) k += c.length + ',';
   k += '|';
-  for (const s of g.slots()) k += s ? s.color + ':' + s.remaining + ',' : '-,';
+  for (const s of g.slots()) k += s ? s.color + ':' + s.remaining + (s.link === undefined ? ',' : `~${s.link},`) : '-,';
   return k;
 }
 

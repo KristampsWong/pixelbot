@@ -25,7 +25,7 @@ describe('linked tiles', () => {
     expect(validateLevel(link(base, 1, [0, 0], [2, 0])).join()).toMatch(/不相邻/);
     const one = base.columns.map((c) => c.map((t) => ({ ...t })));
     one[0][0].link = 7;
-    expect(validateLevel({ ...base, columns: one }).join()).toMatch(/正好 2 张/);
+    expect(validateLevel({ ...base, columns: one }).join()).toMatch(/应该是 2~3 张/);
   });
 
   it('both go into slots together, left first; tapping either side works', () => {

@@ -46,7 +46,7 @@ export function minimumColorDistance(palette: string[]): number {
 const WALL = -2;
 const EMPTY = -1;
 
-export type WallLayout = 'fortress' | 'double' | 'rooms' | 'comb' | 'pillars' | 'contour' | 'open';
+export type WallLayout = 'none' | 'fortress' | 'double' | 'rooms' | 'comb' | 'pillars' | 'contour' | 'open';
 export const WALL_LAYOUTS: WallLayout[] = ['fortress', 'double', 'rooms', 'comb', 'pillars', 'contour', 'open'];
 export type BoardShape = 'square' | 'rounded' | 'circle' | 'octagon' | 'cross' | 'heart' | 'diamond';
 export const BOARD_SHAPES: BoardShape[] = ['square', 'rounded', 'circle', 'octagon', 'cross', 'heart', 'diamond'];
@@ -55,7 +55,7 @@ export const RIM_MODES: RimMode[] = ['full', 'partial', 'none'];
 
 /**
  * 一关的画板变体。
- * - layout：墙型。fortress 一圈墙；double 内外两圈、门错开；rooms 一圈 + 十字隔成四间；comb 一圈 + 蛇形隔板；
+ * - layout：墙型。none 没有墙；fortress 一圈墙；double 内外两圈、门错开；rooms 一圈 + 十字隔成四间；comb 一圈 + 蛇形隔板；
  *   pillars 散落短墙；contour 沿着图案轮廓的墙；open 断开的弧形墙（U / L 形，有的方向敞开）。
  * - shape：画板外形。形状外面的格子一开始就是空的。
  * - rim：外圈图案。full 一整圈；partial 只有一到三条边；none 没有外圈，背景直接铺到边。
@@ -231,7 +231,9 @@ function finishScene(pic: Picture, variant: Variant, widths: number[], seed: num
   };
 
   const layout = variant.layout;
-  if (layout === 'fortress') {
+  if (layout === 'none') {
+    // 没有石墙：难度靠颜色的层次和牌的顺序
+  } else if (layout === 'fortress') {
     ring(rd);
     openDoors(ringDoors(rd), 2 + Math.floor(rand() * 2));
   } else if (layout === 'double') {

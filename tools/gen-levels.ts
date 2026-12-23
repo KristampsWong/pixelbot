@@ -1,17 +1,17 @@
-// 离线关卡生成器：node tools/gen-levels.ts [--no-verify] [--count N] [--out path] [--quiet]
+// 离线关卡生成器：node tools/gen-levels.ts [--count N] [--out path] [--quiet]
 // 输出 public/levels.json（LevelsFile，500 关，id 1..500）。输出是确定的：同样的代码 + 同样的求解器 → 同样的文件。
 //
 // 流程（每一关）：
-//   1. 关卡规划（planLevel）：画板 32–40、9–10 色，500 关全程同一个难度区间（不做从易到难）。
+//   1. 关卡规划（planLevel）：正方形画板 32–36、没有石墙、7–9 色，500 关全程同一个难度目标（不做从易到难）。
 //   2. 选图（Picker）：从 emoji 素材池挑一张颜色数合适、和最近 15 关不像的图；约 13% 的关卡重用
 //      ≥100 关之前用过一次的好图，并换背景样式 + 镜像。
-//   3. 组装画板（scene-boards.ts）：主体 + 外圈图案（用里面也有的颜色）+ 墙和门。
+//   3. 组装画板（scene-boards.ts）：主体 + 外圈图案；再放锁的钥匙和木箱（placeObstacles）。
 //   4. 自然顺序（naturalOrder）：用规则引擎模拟一个理想玩家，牌的大小 ≤ 现在能拆的量，按这个顺序 1 个槽位就能过。
-//      再分到 4 列、按强度 p 扰动、加绑定牌。
-//   5. 用 solver.rate() 打分，p 自动调整直到落进目标区间；最后加隐藏牌（只影响显示）。
-//   --no-verify：用实际规则引擎模拟随机对局（可解性 = 有一局"能拆就拆"的对局赢了；
-//      难度 = 带随机乱点的对局输的比例，量纲和 solver 的 score 不同），每关只取第一个可解的结果。
+//      牌大小混搭（1~50），分到 5 列，加锁和绑定牌（2~3 张，整组一起腾出槽位，linkHold）。
+//   5. 从自然顺序出发一步步换牌搜索（searchOrder），直到前半局、后半局都会卡人（GOAL），并且 solve() 证明有解。
+//      最后加隐藏牌（只影响显示）。
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { once } from 'node:events';
 import { isMainThread, parentPort, Worker } from 'node:worker_threads';
@@ -20,10 +20,11 @@ import type { Art, BgStyle, Composed } from './pixelize.mjs';
 import { loadPool, sigDist, ROOT } from './pool.mjs';
 import type { PoolEntry } from './pool.mjs';
 import { Game } from '../src/core/game.ts';
-import { encodeCells, validateLevel } from '../src/core/level.ts';
-import type { LevelData, LevelsFile, Tile } from '../src/core/types.ts';
+import { solve } from '../src/core/solver.ts';
+import { crateCells, encodeCells, validateLevel } from '../src/core/level.ts';
+import type { Crate, Key, LevelData, LevelsFile, Tile } from '../src/core/types.ts';
 import { composeScene, minimumColorDistance } from './scene-boards.ts';
-import type { BoardShape, RimMode, Variant, WallLayout } from './scene-boards.ts';
+import type { RimMode, Variant } from './scene-boards.ts';
 
 // ------------------------------------------------------------ 参数
 const argv = process.argv.slice(2);
@@ -31,24 +32,27 @@ const argVal = (name: string): string | undefined => {
   const k = argv.indexOf(name);
   return k >= 0 ? argv[k + 1] : undefined;
 };
-const VERIFY = !argv.includes('--no-verify');
 const COUNT = Math.max(1, Math.min(500, Number(argVal('--count') ?? 500)));
 const OUT = path.resolve(argVal('--out') ?? path.join(ROOT, 'public/levels.json'));
 const QUIET = argv.includes('--quiet');
 
+/**
+ * 难度目标（[最低, 最高]）。win = "能拆就拆"贪心玩家的整局胜率；early = 牌还没用掉一半就输掉的比例；
+ * late = 照着解法走到 50%、60%、70% 再开始乱点的平均胜率（旧关卡约 90%：过了一个难点后面随便点都行）。
+ * met = 每把锁真的挡过人的对局比例（锁排到了最前面、钥匙还没拿到），取最低的那把。
+ */
+const GOAL = { win: [0.22, 0.42], early: [0.15, 0.35], late: [0, 0.35], met: [0.4, 1] } as const;
+/** 每关几组绑定牌 */
+const LINKS = (argVal('--links') ?? '5,8').split(',').map(Number);
 const SLOTS = Number(argVal('--slots') ?? 5);
-const COLUMNS = 4;
+const COLUMNS = 5;
 const MAX_COLORS = 11;
 const REPEAT_GAP = 100;
-const BATCH_SIZE = 4;
-const MAX_ATTEMPTS = 20; // 每张候选图最多试多少次扰动
+const BATCH_SIZE = 50; // 一批一起挑图（≤ REPEAT_GAP，结果和线程数无关）
+const WORKERS = Number(argVal('--workers') ?? Math.max(1, os.availableParallelism() - 2));
 const MAX_ART_ATTEMPTS = 16;
-const SOLVER_MAX_NODES = Number(argVal('--nodes') ?? 20_000);
-// 难度区间（1 - 贪心胜率）：0.55–0.8 = 一个"能拆就拆"、不往后看的玩家 20%–45% 能过
-const BAND = [Number(argVal('--lo') ?? 0.55), Number(argVal('--hi') ?? 0.8)] as const;
-const MAX_TILE = 30; // 每张牌最多 30 块：一关五六十张牌，每一步都要想
-/** 固定扰动强度（调参用）：给了就不自动调 p，也不卡难度区间 */
-const FIXED_P = argVal('--p') === undefined ? null : Number(argVal('--p'));
+const SOLVER_MAX_NODES = Number(argVal('--nodes') ?? 1_500); // 能解的话几十步就解出来，搜太久的不要
+const MAX_TILE = 50; // 每张牌最多几块。大小混搭：小牌卡位置，大牌占时间（见 splitMixed）
 
 // ------------------------------------------------------------ 小工具
 type Rand = () => number;
@@ -62,39 +66,36 @@ function pickWeighted<T>(items: T[], weights: number[], rand: Rand): T {
 }
 const round3 = (v: number) => Math.round(v * 1000) / 1000;
 
-/** 一局随机对局。eps = 不管能不能拆、随便点的概率；返回是否赢。 */
-function playout(level: LevelData, rand: Rand, eps: number): boolean {
-  const game = new Game(level);
+/** 一局随机对局。eps = 不管能不能拆、随便点的概率；met 会记下挡过人的锁；返回是否赢。 */
+function playout(from: LevelData | Game, rand: Rand, eps: number, met?: Set<number>): boolean {
+  const game = from instanceof Game ? from : new Game(from);
   game.recordUndo = false;
   game.settle();
   while (game.status() === 'playing') {
     const options = game.columns().map((_, c) => c).filter((c) => game.canPick(c));
-    const active = options.filter((c) => game.pickGroup(c)!.some((col) => {
-      const color = game.columns()[col][0].color;
+    const active = options.filter((c) => game.groupTiles(c)!.some(({ color }) => {
       for (let i = 0; i < game.w * game.h; i++) if (game.cell(i) === color && game.isExposed(i)) return true;
       return false;
     }));
     const pool = active.length > 0 && rand() >= eps ? active : options;
     game.pick(pool[Math.floor(rand() * pool.length)]);
     game.settle();
+    if (met) for (const col of game.columns()) if (col[0]?.lock !== undefined) met.add(col[0].lock);
   }
   return game.status() === 'won';
 }
 
 // ------------------------------------------------------------ 牌：拆分 + 自然顺序 + 分列 + 扰动
-/** 把 n 块拆成若干张牌，每张 ≤ max，大小有变化（不是全都顶格） */
-function splitVaried(n: number, max: number, rand: Rand): number[] {
-  if (n <= 0) return [];
-  let k = Math.max(Math.ceil(n / max), Math.round(n / (max * (0.55 + 0.4 * rand()))));
-  k = Math.max(1, Math.min(k, Math.ceil(n / 4))); // 别拆得太碎
-  const wts = Array.from({ length: k }, () => 0.6 + 0.8 * rand());
-  const sum = wts.reduce((a, b) => a + b, 0);
-  const sizes = wts.map((x) => clamp(Math.floor((n * x) / sum), 1, max));
-  let diff = n - sizes.reduce((a, b) => a + b, 0);
-  for (let j = 0; diff !== 0; j = (j + 1) % k) {
-    if (diff > 0 && sizes[j] < max) { sizes[j]++; diff--; } else if (diff < 0 && sizes[j] > 1) { sizes[j]--; diff++; }
+/** 拆法：小（1~6）、中（8~22）、大（26~50）混着来 */
+function splitMixed(n: number, max: number, rand: Rand): number[] {
+  const out: number[] = [];
+  while (n > 0) {
+    const x = rand();
+    const size = Math.min(n, max, x < 0.22 ? randInt(rand, 1, 6) : x < 0.62 ? randInt(rand, 8, 22) : randInt(rand, 26, 50));
+    out.push(size);
+    n -= size;
   }
-  return sizes;
+  return out;
 }
 
 /** 现在每种颜色"只靠这种颜色"能拆掉多少块：从露出来的同色方块出发、只穿过同色方块的连通块大小 */
@@ -112,7 +113,7 @@ function drainable(g: Game, nColors: number): number[] {
       const k = q.pop()!, x = k % w;
       out[c]++;
       for (const j of [k - w, x > 0 ? k - 1 : -1, x < w - 1 ? k + 1 : -1, k + w]) {
-        if (j >= 0 && j < n && !seen[j] && g.cell(j) === c) { seen[j] = 1; q.push(j); }
+        if (j >= 0 && j < n && !seen[j] && g.cell(j) === c && !g.isCovered(j)) { seen[j] = 1; q.push(j); }
       }
     }
   }
@@ -123,8 +124,9 @@ function drainable(g: Game, nColors: number): number[] {
  * 自然顺序：用规则引擎模拟一个理想玩家拆图（1 个槽位）。每一步从"现在露出来的颜色"里按可拆量加权随机选一种，
  * 出它计划中的下一张牌；牌的大小不超过"现在只靠这种颜色就能拆掉的块数"（不够就先出一张小的，余下的留到后面）。
  * 拆哪几块由引擎决定，所以这个顺序在真实规则下 1 个槽位一定能过。
+ * keyAt[k]（可选，会填上）= 出完第几张牌之后拿到第 k 把钥匙。
  */
-function naturalOrder(base: Omit<LevelData, 'columns' | 'difficulty'>, rand: Rand): Tile[] {
+function naturalOrder(base: Omit<LevelData, 'columns' | 'difficulty'>, rand: Rand, keyAt?: number[]): Tile[] {
   const P = base.palette.length;
   const g = new Game({ ...base, columns: [[]], slots: 1, difficulty: 0 });
   g.recordUndo = false;
@@ -132,7 +134,7 @@ function naturalOrder(base: Omit<LevelData, 'columns' | 'difficulty'>, rand: Ran
   const queue = g.columns()[0] as Tile[];
   const counts = new Array(P).fill(0);
   for (let i = 0; i < g.w * g.h; i++) if (g.cell(i) >= 0) counts[g.cell(i)]++;
-  const plan = counts.map((n) => splitVaried(n, MAX_TILE, rand));
+  const plan = counts.map((n) => splitMixed(n, MAX_TILE, rand));
   const seq: Tile[] = [];
   while (g.remainingBlocks() > 0) {
     const D = drainable(g, P);
@@ -157,18 +159,21 @@ function naturalOrder(base: Omit<LevelData, 'columns' | 'difficulty'>, rand: Ran
     g.settle();
     if (g.slots()[0] !== null) throw new Error('naturalOrder: 牌没有拆完');
     seq.push({ ...tile });
+    if (keyAt) base.keys?.forEach((_, k) => { if (keyAt[k] === undefined && !g.keyWaiting(k)) keyAt[k] = seq.length; });
   }
   return seq;
 }
 
-/** 按顺序分到 4 列：每列保持相对顺序（所以按原序列点一定能点到），长度差 ≤ 2 */
-function dealColumns(seq: Tile[], rand: Rand): Tile[][] {
+/** 按顺序分到各列：每列保持相对顺序（所以按原序列点一定能点到），长度差 ≤ 2 */
+function dealColumns(seq: Tile[], rand: Rand, order?: number[][]): Tile[][] {
   const cols: Tile[][] = Array.from({ length: COLUMNS }, () => []);
-  for (const t of seq) {
+  for (const [i, t] of seq.entries()) {
     const min = Math.min(...cols.map((c) => c.length));
     const loose = rand() < 0.25;
     const ok = cols.map((_, k) => k).filter((k) => cols[k].length <= min + (loose ? 1 : 0));
-    cols[ok[Math.floor(rand() * ok.length)]].push({ ...t });
+    const k = ok[Math.floor(rand() * ok.length)];
+    cols[k].push({ ...t });
+    order?.[k].push(i);
   }
   return cols;
 }
@@ -190,31 +195,103 @@ function perturb(cols: Tile[][], p: number, rand: Rand): Tile[][] {
   return out;
 }
 
-/** 加绑定：在相邻两列的同一排挑 n 对还没绑定的牌连起来（编号 1..n） */
-function addLinks(cols: Tile[][], n: number, rand: Rand): Tile[][] {
-  if (n <= 0) return cols;
+/** 绑定：左右两张、上下两张、三张（上下一串 / 左右一排 / 拐角）混着来，从浅到深铺开 */
+function addGroups(cols: Tile[][], n: number, triples: number, rand: Rand): Tile[][] {
   const out = cols.map((c) => c.map((t) => ({ ...t })));
-  const cand: [number, number][] = [];
-  for (let c = 0; c + 1 < out.length; c++) {
-    const rows = Math.min(out[c].length, out[c + 1].length);
-    for (let i = 0; i < rows; i++) cand.push([c, i]);
-  }
-  for (let k = cand.length - 1; k > 0; k--) { const j = Math.floor(rand() * (k + 1)); [cand[k], cand[j]] = [cand[j], cand[k]]; }
-  let id = 1;
-  for (const [c, i] of cand) {
-    if (id > n) break;
-    if (out[c][i].link !== undefined || out[c + 1][i].link !== undefined) continue;
-    out[c][i].link = id;
-    out[c + 1][i].link = id;
-    id++;
+  const SHAPES2 = [[[0, 0], [1, 0]], [[0, 0], [0, 1]], [[0, 0], [0, 1]]];
+  const SHAPES3 = [[[0, 0], [0, 1], [0, 2]], [[0, 0], [1, 0], [2, 0]], [[0, 0], [0, 1], [1, 1]]];
+  const rows = Math.max(...out.map((c) => c.length));
+  const three = new Set<number>();
+  while (three.size < Math.min(triples, n)) three.add(randInt(rand, 0, n - 1));
+  for (let id = 1; id <= n; id++) {
+    const list = three.has(id - 1) ? SHAPES3 : SHAPES2;
+    for (let t = 0; t < 30; t++) {
+      const shape = list[randInt(rand, 0, list.length - 1)];
+      const c0 = randInt(rand, 0, COLUMNS - 1), r0 = Math.floor(((id - 1 + rand()) * rows) / n);
+      const at = shape.map(([c, r]) => out[c0 + c]?.[r0 + r]);
+      if (at.some((x) => !x || x.link !== undefined || x.lock !== undefined)) continue;
+      for (const x of at) x!.link = id;
+      break;
+    }
   }
   return out;
+}
+
+const KEY_COLORS = ['#ffc21a', '#22b4f5', '#ff6fb5'];
+type Base = Omit<LevelData, 'columns' | 'difficulty'>;
+/**
+ * 机关：在画板里挖出放钥匙的 2×3 格（埋在离边远的地方），再用木箱盖住几块长方形。
+ * 木箱要的数量只算箱子外面的方块。放不下 / 某种颜色被挖没了 / 理想玩家也拆不完时返回 null。
+ */
+function placeObstacles(base: Base, plan: Plan, rand: Rand): Base | null {
+  const { w, h } = base;
+  const cells = [...base.cells];
+  const used = new Set<number>();
+  const rect = (x: number, y: number, rw: number, rh: number) => crateCells({ x, y, w: rw, h: rh, color: 0, need: 0 }, w);
+  const place = (rw: number, rh: number, edge: number, gap: number): { x: number; y: number } | null => {
+    for (let t = 0; t < 200; t++) {
+      const x = randInt(rand, edge, w - edge - rw), y = randInt(rand, edge, h - edge - rh);
+      if (rect(x, y, rw, rh).some((c) => !/[0-9a-z]/.test(cells[c]))) continue;
+      // 和别的机关隔开几格
+      const near = [...used].some((c) => c % w >= x - gap && c % w < x + rw + gap && Math.floor(c / w) >= y - gap && Math.floor(c / w) < y + rh + gap);
+      if (!near) return { x, y };
+    }
+    return null;
+  };
+  const crates: Crate[] = [];
+  for (let k = 0; k < plan.crates; k++) {
+    const rw = randInt(rand, 7, 11), rh = randInt(rand, 6, 9);
+    const at = place(rw, rh, 0, 3);
+    if (!at) return null;
+    crates.push({ ...at, w: rw, h: rh, color: 0, need: 0 });
+    for (const c of rect(at.x, at.y, rw, rh)) used.add(c);
+  }
+  const keys: Key[] = [];
+  for (let k = 0; k < plan.keys; k++) {
+    const at = place(2, 3, Math.round(w * (0.18 + 0.1 * rand())), 2);
+    if (!at) return null;
+    const own = rect(at.x, at.y, 2, 3);
+    for (const c of own) { cells[c] = '#'; used.add(c); }
+    keys.push({ cells: own, hex: KEY_COLORS[(k + plan.id) % KEY_COLORS.length] });
+  }
+  const P = base.palette.length;
+  const total = new Array(P).fill(0), outside = new Array(P).fill(0);
+  const under = new Set(crates.flatMap((b) => crateCells(b, w)));
+  cells.forEach((ch, i) => { if (ch === '#' || ch === '.') return; const c = parseInt(ch, 36); total[c]++; if (!under.has(i)) outside[c]++; });
+  if (total.some((n) => n === 0)) return null;
+  const free = outside.map((_, c) => c).filter((c) => outside[c] >= 8);
+  for (const b of crates) {
+    if (!free.length) return null;
+    b.color = free.splice(randInt(rand, 0, free.length - 1), 1)[0];
+    b.need = Math.max(4, Math.round(outside[b.color] * (0.3 + 0.35 * rand())));
+  }
+  const out: Base = { ...base, cells: cells.join(''), ...(keys.length ? { keys } : {}), ...(crates.length ? { crates } : {}) };
+  try { naturalOrder(out, rand); } catch { return null; }
+  return out;
+}
+
+/** 开局牌序：自然顺序 → 分列 → 打乱 p → 每把锁插在"理想玩家拿到钥匙之后才要用的牌"前面 → 绑定 */
+function startOrder(base: Base, plan: Plan, p: number, rand: Rand): Tile[][] {
+  const keyAt: number[] = [];
+  const order: number[][] = Array.from({ length: COLUMNS }, () => []);
+  const natural = dealColumns(naturalOrder(base, rand, keyAt), rand, order);
+  const cols = perturb(natural, p, rand);
+  const taken = new Set<number>();
+  keyAt.forEach((time, k) => {
+    // 锁后面至少留 3 张牌；每列最多一把锁
+    const at = order.map((list, c) => ({ c, pos: list.filter((i) => i < time).length })).filter(({ c, pos }) => !taken.has(c) && order[c].length - pos >= 3);
+    const pool = at.length ? at : order.map((list, c) => ({ c, pos: list.length - 3 })).filter(({ c }) => !taken.has(c));
+    const { c, pos } = pool[randInt(rand, 0, pool.length - 1)];
+    taken.add(c);
+    cols[c].splice(Math.max(1, pos), 0, { color: 0, count: 0, lock: k });
+  });
+  return addGroups(cols, plan.links, plan.triples, rand);
 }
 
 /** 隐藏牌：排在后面时看不到颜色和数量（只影响显示，不影响解法） */
 function addHidden(level: LevelData, fraction: number) {
   const rand = rng(hashStr(`hidden:${level.id}`));
-  for (const col of level.columns) for (let k = 1; k < col.length; k++) if (rand() < fraction) col[k].hidden = true;
+  for (const col of level.columns) for (let k = 1; k < col.length; k++) if (rand() < fraction && col[k].lock === undefined) col[k].hidden = true;
 }
 
 // ------------------------------------------------------------ 关卡规划
@@ -225,54 +302,46 @@ interface Plan {
   colorsHi: number;
   maxTile: number;
   styles: BgStyle[];
-  links: number; // 绑定牌有几对
+  links: number; // 绑定牌有几组
+  triples: number; // 其中几组是三张
+  keys: number; // 几把锁和钥匙
+  crates: number; // 几个木箱
   hidden: number; // 隐藏牌比例
   variant: Variant; // 墙型 / 画板外形 / 外圈 / 封边
 }
 
-// ------------------------------------------------------------ 画板变体：相邻两关不重复
-const LAYOUT_WEIGHT: Record<WallLayout, number> = { fortress: 1, double: 1, rooms: 1, comb: 0.8, pillars: 0.7, contour: 1.4, open: 1.2 };
-const SHAPE_WEIGHT: Record<BoardShape, number> = { square: 0, rounded: 1, circle: 1, octagon: 1, cross: 0.9, heart: 0.7, diamond: 0.8 };
-const RIM_WEIGHT: Record<RimMode, number> = { full: 1, partial: 1.1, none: 0.8 };
-const SEALS = [1, 2, 4, 8, 1 | 8, 1 | 2, 2 | 4, 4 | 8, 1 | 4, 2 | 8];
-const variantMemo: Variant[] = [];
-
-/**
- * 每关的画板变体。按关号顺序确定（同一关永远一样），并且：
- * - 墙型、外圈和上一关不同；
- * - 方形画板约 40%，不会连着三关都是方形；不是方形时和上一关的形状也不同；
- * - 方形画板约 40% 封住一两条边。
- */
-function variantFor(id: number): Variant {
-  if (variantMemo[id]) return variantMemo[id];
-  let v: Variant;
-  if (id <= 1) v = { layout: 'fortress', shape: 'square', rim: 'full', seal: 0 };
-  else {
-    const prev = variantFor(id - 1), prev2 = id > 2 ? variantFor(id - 2) : null;
-    const rand = rng(hashStr(`variant:${id}`));
-    const pick = <T extends string>(weights: Record<T, number>, avoid: T[]): T => {
-      const keys = (Object.keys(weights) as T[]).filter((k) => !avoid.includes(k) && weights[k] > 0);
-      return pickWeighted(keys, keys.map((k) => weights[k]), rand);
-    };
-    const layout = pick(LAYOUT_WEIGHT, [prev.layout]);
-    const squareOk = !(prev.shape === 'square' && prev2?.shape === 'square');
-    const shape: BoardShape = squareOk && rand() < 0.4 ? 'square' : pick(SHAPE_WEIGHT, [prev.shape]);
-    const rim = pick(RIM_WEIGHT, [prev.rim]);
-    const seal = shape === 'square' && rand() < 0.4 ? SEALS[Math.floor(rand() * SEALS.length)] : 0;
-    v = { layout, shape, rim, seal };
+/** 前 10 关的 [锁, 木箱] 数：先各出现一次，再叠着来；之后每关从 LATER_OBSTACLES 里挑，和上一关不同 */
+const FIRST_OBSTACLES = [[1, 0], [0, 1], [1, 1], [2, 0], [1, 1], [2, 1], [1, 2], [2, 1], [1, 2], [2, 2]];
+const LATER_OBSTACLES = [[1, 1], [2, 0], [0, 2], [2, 1], [1, 2], [2, 2]];
+const obstacleMemo: number[] = [];
+function obstaclesFor(id: number): number[] {
+  if (id <= FIRST_OBSTACLES.length) return FIRST_OBSTACLES[id - 1];
+  for (let k = FIRST_OBSTACLES.length + 1; k <= id; k++) {
+    if (obstacleMemo[k] !== undefined) continue;
+    const list = LATER_OBSTACLES.map((_, i) => i).filter((i) => i !== obstacleMemo[k - 1]);
+    obstacleMemo[k] = list[randInt(rng(hashStr(`obstacles:${k}`)), 0, list.length - 1)];
   }
-  variantMemo[id] = v;
-  return v;
+  return LATER_OBSTACLES[obstacleMemo[id]];
+}
+
+/** 画板一律是完整的正方形，没有石墙；外圈和相邻的关不总一样 */
+function variantFor(id: number): Variant {
+  const rand = rng(hashStr(`variant:${id}`));
+  const rims: RimMode[] = ['none', 'full', 'partial'];
+  return { layout: 'none', shape: 'square', rim: rims[(id + (rand() < 0.5 ? 1 : 0)) % 3], seal: 0 };
 }
 
 // 全程同一难度：画板、绑定牌、隐藏牌都只是每关随机一点，不随关号增长
 function planLevel(id: number): Plan {
   const rand = rng(hashStr(`plan:${id}`));
-  const board = id === 1 ? 36 : 32 + 2 * randInt(rand, 0, 4);
+  const board = id === 1 ? 36 : 32 + 2 * randInt(rand, 0, 2);
   return {
     id, board, colorsLo: 7, colorsHi: 9, maxTile: MAX_TILE,
     styles: ['ground', 'bands', 'stripes', 'clouds', 'patches', 'solid'],
-    links: randInt(rand, 1, 3),
+    links: randInt(rand, LINKS[0], LINKS[1]),
+    triples: randInt(rand, 1, 2),
+    keys: obstaclesFor(id)[0],
+    crates: obstaclesFor(id)[1],
     hidden: 0.2 + 0.15 * rand(),
     variant: variantFor(id),
   };
@@ -393,83 +462,130 @@ class Picker {
 }
 
 // ------------------------------------------------------------ 打分
-interface Score { solvable: boolean; score: number; timedOut: boolean; nodes: number }
-type RateFn = (level: LevelData) => Score;
-
-function proxyRate(level: LevelData): Score {
-  const rand = rng(hashStr(`proxy:${level.id}:${JSON.stringify(level.columns).length}`) ^ level.columns.flat().reduce((a, t) => a * 31 + t.count + t.color * 7, 7));
-  let solvable = false;
-  for (let k = 0; k < 10 && !solvable; k++) solvable = playout(level, rand, 0);
-  if (!solvable) return { solvable: false, score: 1, timedOut: false, nodes: 0 };
-  let lost = 0;
-  const N = 16;
-  for (let k = 0; k < N; k++) if (!playout(level, rand, 0.3)) lost++;
-  return { solvable: true, score: lost / N, timedOut: false, nodes: 0 };
+/** win = 胜率；early = 牌还没用掉一半就输了的比例；met 见 GOAL */
+function greedyRuns(level: LevelData, runs: number, seed = 'greedy'): { win: number; early: number; met: number } {
+  const rand = rng(hashStr(`${seed}:${level.id}`));
+  const tiles = level.columns.reduce((a, c) => a + c.length, 0);
+  let won = 0, early = 0;
+  const metCount = (level.keys ?? []).map(() => 0);
+  for (let k = 0; k < runs; k++) {
+    const g = new Game(level);
+    const met = new Set<number>();
+    if (playout(g, rand, 0, met)) won++;
+    else if (g.columns().reduce((a, c) => a + c.length, 0) > tiles / 2) early++;
+    for (const m of met) metCount[m]++;
+  }
+  return { win: won / runs, early: early / runs, met: Math.min(1, ...metCount.map((m) => m / runs)) };
 }
 
-/**
- * 难度 = 1 - "能拆就拆"贪心玩家的胜率（GREEDY_RUNS 局，种子固定）。
- * 求解器（solver.rate 的 score）在这种大画板上基本分不出高低，所以只用 solve() 保证一定有解：
- * 搜索超时也算不合格（不确定能不能过的关卡不要）。
- */
-async function solverRate(): Promise<RateFn> {
-  const { solve } = await import('../src/core/solver.ts');
-  return (level) => {
-    const r = solve(level, { maxNodes: SOLVER_MAX_NODES });
-    if (!r.solvable) return { solvable: false, score: 1, timedOut: r.timedOut, nodes: r.nodes };
-    return { solvable: true, score: 1 - greedyWinRate(level), timedOut: false, nodes: r.nodes };
-  };
-}
-
-const GREEDY_RUNS = 48;
-function greedyWinRate(level: LevelData, runs = GREEDY_RUNS): number {
-  const rand = rng(hashStr(`greedy:${level.id}`));
+const LATE_RUNS = 32;
+/** 照着解法走到 50%、60%、70%，再从那里开始乱点，平均有多少能过 */
+function lateWinRate(level: LevelData, solution: number[], seed = 'late'): number {
+  const rand = rng(hashStr(`${seed}:${level.id}`));
+  const g = new Game(level);
+  g.recordUndo = false;
+  g.settle();
+  const stops = [0.5, 0.6, 0.7].map((f) => Math.floor(f * solution.length));
   let won = 0;
-  for (let k = 0; k < runs; k++) if (playout(level, rand, 0)) won++;
-  return won / runs;
+  for (let t = 0; t <= stops[2]; t++) {
+    if (stops.includes(t)) for (let k = 0; k < LATE_RUNS; k++) if (playout(g.clone(), rand, 1)) won++;
+    g.pick(solution[t]);
+    g.settle();
+  }
+  return won / (LATE_RUNS * stops.length);
 }
 
 // ------------------------------------------------------------ 主流程
 interface Stats { attempts: number; unsolvable: number; timedOut: number; outOfBand: number; repicks: number; solverMs: number }
 const emptyStats = (): Stats => ({ attempts: 0, unsolvable: 0, timedOut: 0, outOfBand: 0, repicks: 0, solverMs: 0 });
 
-interface Made { level: LevelData; tries: number; p: number }
+interface Made { level: LevelData; tries: number; late: number }
 interface OrderJob { plan: Plan; comp: Composed; name: string }
 interface OrderResult { made: Made | null; stats: Stats }
 
-function makeOrder({ plan, comp, name }: OrderJob, rateFn: RateFn, stats: Stats): Made | null {
+const outside = (v: number, [lo, hi]: readonly [number, number]) => Math.max(0, lo - v, v - hi);
+const SEARCH_STARTS = 4;
+const SEARCH_STEPS = 450;
+
+/**
+ * 牌序：从打乱过的自然顺序出发，每次随便换几张牌（或在同色的两张牌之间挪几块），
+ * 只留下"仍然有解、并且离 GOAL 更近"的改动。画板没有墙时随机打乱几乎不影响胜率，要这样找才难得起来。
+ */
+function searchOrder(plan: Plan, plain: Base, stats: Stats): Made | null {
+  type Judged = { cost: number; win: number };
+  const judge = (columns: Tile[][], best: number): Judged | null => {
+    const level: LevelData = { ...base, columns, difficulty: 0 };
+    stats.attempts++;
+    const t0 = performance.now();
+    const r = solve(level, { maxNodes: SOLVER_MAX_NODES });
+    stats.solverMs += performance.now() - t0;
+    if (!r.solution) { stats.unsolvable++; if (r.timedOut) stats.timedOut++; return null; }
+    const { win, early, met } = greedyRuns(level, 32);
+    let cost = 2 * outside(win, GOAL.win) + 1.5 * outside(early, GOAL.early) + outside(met, GOAL.met);
+    if (cost < best) cost += 1.2 * outside(lateWinRate(level, r.solution), GOAL.late);
+    return { cost, win };
+  };
+  let tries = 0;
+  let base = plain;
+  for (let start = 0; start < SEARCH_STARTS; start++) {
+    const rand = rng(hashStr(`search:${plan.id}:${plain.name}:${start}`));
+    let placed: Base | null = null;
+    for (let k = 0; !placed && k < 20; k++) placed = placeObstacles(plain, plan, rand);
+    if (!placed) return null;
+    base = placed;
+    let cur: Tile[][] = [];
+    let best: Judged | null = null;
+    for (let k = 0; !best && k < 16; k++) {
+      cur = startOrder(base, plan, k < 3 ? 1.2 : k < 7 ? 0.5 : k < 11 ? 0.2 : 0, rand);
+      best = judge(cur, Infinity);
+    }
+    if (!best) continue;
+    for (let step = 0; step < SEARCH_STEPS && best.cost > 0; step++) {
+      tries++;
+      const next = cur.map((c) => c.map((t) => ({ ...t })));
+      for (let m = randInt(rand, 1, 3); m > 0; m--) {
+        const a = next[randInt(rand, 0, COLUMNS - 1)], b = next[randInt(rand, 0, COLUMNS - 1)];
+        const p = a[randInt(rand, 0, a.length - 1)], q = b[randInt(rand, 0, b.length - 1)];
+        if (p === q) continue;
+        if (p.lock !== undefined || q.lock !== undefined) {
+          // 锁：在自己那一列里前后挪一张（不插进上下绑定的牌中间，不挪到最前面）
+          const col = p.lock !== undefined ? a : b, i = col.indexOf(p.lock !== undefined ? p : q), j = i + (rand() < 0.5 ? -1 : 1);
+          if (j < 1 || j > col.length - 4 || col[j].lock !== undefined) continue;
+          const beyond = col[j + (j - i)];
+          if (col[j].link !== undefined && beyond?.link === col[j].link) continue;
+          [col[i], col[j]] = [col[j], col[i]];
+          continue;
+        }
+        if (p.color === q.color && rand() < 0.25) {
+          const move = Math.min(MAX_TILE - p.count, q.count - 1, randInt(rand, 1, 16));
+          if (move > 0) { p.count += move; q.count -= move; }
+        } else {
+          // 只换颜色和数量，绑定留在原位
+          [p.color, q.color] = [q.color, p.color];
+          [p.count, q.count] = [q.count, p.count];
+        }
+      }
+      const j = judge(next, best.cost);
+      if (j && j.cost <= best.cost) { best = j; cur = next; }
+    }
+    if (best.cost > 0) continue;
+    // 复核：换一套随机数再量，免得只是凑巧在搜索用的那几局里难
+    const level: LevelData = { ...base, columns: cur, difficulty: 0 };
+    const check = greedyRuns(level, 128, 'check');
+    const late = lateWinRate(level, solve(level, { maxNodes: SOLVER_MAX_NODES }).solution!, 'check-late');
+    if (outside(check.win, [0.17, 0.47]) || outside(check.early, [0.1, 0.42]) || late > 0.45 || check.met < 0.3) { stats.outOfBand++; continue; }
+    level.difficulty = round3(1 - check.win);
+    return { level, tries, late };
+  }
+  return null;
+}
+
+function makeOrder({ plan, comp, name }: OrderJob, stats: Stats): Made | null {
   const base: Omit<LevelData, 'columns' | 'difficulty'> = {
     id: plan.id, name, w: comp.w, h: comp.h, palette: comp.palette, cells: encodeCells(comp.cells), slots: SLOTS,
+    linkHold: true,
   };
-  const [lo, hi] = BAND;
-  const mid = (lo + hi) / 2;
-  let best: { made: Made; d: number } | null = null;
-  // 扰动强度：从经验值开始，按结果加减调整（墙多的画板 p=0 就够难，墙少的要多打乱一些）
-  let pc = FIXED_P ?? 0.3;
-  const attempts = FIXED_P !== null ? 1 : VERIFY ? MAX_ATTEMPTS : 4;
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    const rand = rng(hashStr(`order:${plan.id}:${name}:${attempt}`));
-    const natural = dealColumns(naturalOrder(base, rand), rand);
-    const p = FIXED_P ?? clamp(pc * (0.8 + 0.4 * rand()), 0, 6);
-    const level: LevelData = { ...base, columns: addLinks(perturb(natural, p, rand), plan.links, rand), difficulty: 0 };
-    const t0 = performance.now();
-    const r = rateFn(level);
-    stats.solverMs += performance.now() - t0;
-    stats.attempts++;
-    if (r.timedOut) stats.timedOut++;
-    if (!r.solvable) { stats.unsolvable++; pc = Math.max(0, pc - 0.15); continue; }
-    level.difficulty = round3(r.score);
-    const d = r.score < lo ? lo - r.score : r.score > hi ? r.score - hi : 0;
-    const made = { level, tries: attempt + 1, p };
-    if (!best || d < best.d || (d === best.d && Math.abs(r.score - mid) < Math.abs(best.made.level.difficulty - mid))) best = { made, d };
-    if (FIXED_P !== null || !VERIFY || d === 0) break;
-    // 太简单 → 多打乱；太难 → 少打乱（p 可以降到 0：完全按自然顺序）
-    pc = r.score < lo ? clamp(pc + 0.1 + pc * 0.3, 0, 6) : Math.max(0, pc - 0.1 - pc * 0.3);
-  }
-  if (!best) return null;
-  if (best.d > 0) stats.outOfBand++;
-  // 差得太远就换一张图
-  return FIXED_P !== null || best.d <= 0.06 ? best.made : null;
+  return searchOrder(plan, base, stats);
 }
 
 async function gradeInWorker(worker: Worker, job: OrderJob): Promise<OrderResult> {
@@ -482,7 +598,7 @@ async function gradeInWorker(worker: Worker, job: OrderJob): Promise<OrderResult
 async function main() {
   const T0 = performance.now();
   const stats = emptyStats();
-  console.log(`生成 ${COUNT} 关 → ${path.relative(ROOT, OUT)}（${VERIFY ? '用 solve() 验证可解 + 贪心对局定难度' : '--no-verify：用内置随机对局估计'}）`);
+  console.log(`生成 ${COUNT} 关 → ${path.relative(ROOT, OUT)}`);
 
   // 素材池 + 每张图的"自然颜色数"（maxColors=9 时像素化出几种颜色）
   const { unique, stats: poolStats } = loadPool();
@@ -497,14 +613,22 @@ async function main() {
   const picker = new Picker(items, COUNT);
   const levels: LevelData[] = [];
   const meta: { id: number; plan: Plan; built: Built; made: Made }[] = [];
-  const workers = Array.from({ length: Math.min(COUNT, BATCH_SIZE) }, () =>
+  const workers = Array.from({ length: Math.min(COUNT, WORKERS) }, () =>
     new Worker(new URL(import.meta.url), { argv }),
   );
+  /** 空出来的线程马上接下一关；结果按提交顺序返回 */
+  const runJobs = async (jobs: OrderJob[]): Promise<OrderResult[]> => {
+    const results: OrderResult[] = [];
+    let next = 0;
+    await Promise.all(workers.map(async (worker) => {
+      while (next < jobs.length) { const k = next++; results[k] = await gradeInWorker(worker, jobs[k]); }
+    }));
+    return results;
+  };
   try {
     // 按关号挑图，各关的牌序和评分可以并行。按关号处理固定批次，输出不受线程完成顺序影响。
     for (let start = 1; start <= COUNT; start += BATCH_SIZE) {
-      const batch = workers.slice(0, COUNT - start + 1).map((worker, i) => ({
-        worker,
+      const batch = Array.from({ length: Math.min(BATCH_SIZE, COUNT - start + 1) }, (_, i) => ({
         id: start + i,
         plan: planLevel(start + i),
         attempted: new Set<PoolItem>(),
@@ -518,9 +642,9 @@ async function main() {
           const built = picker.pick(entry.plan, entry.attempted);
           entry.built = built;
           entry.attempted.add(built.item);
-          return gradeInWorker(entry.worker, { plan: entry.plan, comp: built.comp, name: built.item.e.short_name });
+          return { plan: entry.plan, comp: built.comp, name: built.item.e.short_name };
         });
-        const results = await Promise.all(jobs);
+        const results = await runJobs(jobs);
         for (const [i, result] of results.entries()) {
           const entry = pending[i];
           entry.made = result.made;
@@ -542,7 +666,7 @@ async function main() {
           const L = made.level;
           const nT = L.columns.reduce((a, c) => a + c.length, 0);
           console.log(`[${String(id).padStart(3)}/${COUNT}] ${((performance.now() - T0) / 1000).toFixed(1)}s  ${L.name} ${L.w}×${L.h} ${built.style}${built.mirror ? ' 镜像' : ''} ${L.palette.length}色 ${nT}张牌 `
-            + `分=${L.difficulty} 目标[${BAND[0]},${BAND[1]}] p=${made.p.toFixed(2)} 试${made.tries}次`);
+            + `分=${L.difficulty} 后半局乱点${Math.round(made.late * 100)}% 锁${L.keys?.length ?? 0} 箱${L.crates?.length ?? 0} 绑${new Set(L.columns.flat().filter((t) => t.link).map((t) => t.link)).size}组 试${made.tries}次`);
         }
       }
     }
@@ -591,6 +715,8 @@ async function main() {
   }
   const styleHist: Record<string, number> = {};
   for (const m of meta) styleHist[m.built.style] = (styleHist[m.built.style] ?? 0) + 1;
+  const lates = meta.map((m) => m.made.late);
+  console.log(`从 50~70% 处开始乱点的胜率 ${fmt(lates)}`);
   console.log('背景', JSON.stringify(styleHist));
   if (problems.length) {
     console.log(`问题 ${problems.length} 个：`, problems.slice(0, 20));
@@ -606,10 +732,9 @@ async function main() {
 if (import.meta.main) {
   if (isMainThread) await main();
   else {
-    const rateFn = VERIFY ? await solverRate() : proxyRate;
     parentPort!.on('message', (job: OrderJob) => {
       const stats = emptyStats();
-      const made = makeOrder(job, rateFn, stats);
+      const made = makeOrder(job, stats);
       parentPort!.postMessage({ made, stats } satisfies OrderResult);
     });
   }

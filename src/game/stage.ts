@@ -3,10 +3,15 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import type { Crate, Key } from '../core/types.ts';
 
 export const MAX_BOTS = 256;
 export const BOT_SCALE = 1.25;
 const BG = '#f4dcb8';
+const POP_TIME = 0.45; // 木箱打开 / 钥匙被拿走的动画时长
+
+/** 画板上的木箱或钥匙 */
+interface Prop { obj: THREE.Group; x: number; z: number; gone: number } // gone：0 = 还在，0..1 = 正在消失，1 = 没了
 
 export class Stage {
   readonly renderer: THREE.WebGLRenderer;
@@ -19,17 +24,21 @@ export class Stage {
   holeX = 0;
   holeZ = 3;
   slotZ = 8;
-  padSize = 1.6;
+  /** 画布底部留给槽位格子的高度（CSS 像素）。格子是 HTML 画的，和牌一样大；这里只管机器人从哪出来 */
+  seatRoom = 90;
+  /** 每个槽位的 x（机器人从那里出来），由 placeSlots 按格子在屏幕上的位置反推 */
   slotX: number[] = [];
 
   private cubeMesh: THREE.InstancedMesh | null = null;
   private wallMesh: THREE.InstancedMesh | null = null;
+  private crates: Prop[] = [];
+  private keys: Prop[] = [];
+  private clock = 0;
   private frame: THREE.Mesh | null = null;
   private edge: THREE.Mesh | null = null;
-  private pads: THREE.Mesh[] = [];
-  private padMats: THREE.MeshLambertMaterial[] = [];
   private hole: THREE.Group;
   private palette: THREE.Color[] = [];
+  private keyCells = new Set<number>();
 
   // 机器人
   readonly tintMesh: THREE.InstancedMesh;
@@ -45,7 +54,7 @@ export class Stage {
   private readonly m4 = new THREE.Matrix4();
   static readonly zeroM4 = new THREE.Matrix4().makeScale(0, 0, 0);
   private readonly v3 = new THREE.Vector3();
-  private readonly padEmpty = new THREE.Color('#fff6e8');
+
   private readonly stone = new THREE.Color();
 
   constructor(canvasHost: HTMLElement) {
@@ -76,16 +85,6 @@ export class Stage {
     rim.position.y = 0.04;
     this.hole.add(holeIn, rim);
     scene.add(this.hole);
-
-    // 槽位底座（颜色随牌变）
-    const padGeo = new RoundedBoxGeometry(1, 0.3, 1, 2, 0.12);
-    for (let s = 0; s < 5; s++) {
-      const mat = new THREE.MeshLambertMaterial({ color: this.padEmpty });
-      const pad = new THREE.Mesh(padGeo, mat);
-      scene.add(pad);
-      this.pads.push(pad);
-      this.padMats.push(mat);
-    }
 
     // 机器人：染色部分、固定颜色部分、左右腿、影子、头顶搬运的方块
     const tintGeo = mergeGeometries([
@@ -131,7 +130,7 @@ export class Stage {
   paletteColor(c: number) { return this.palette[c]; }
 
   /** 换关：重建方块网格、摆放回收口和槽位 */
-  setLevel(w: number, h: number, palette: string[], slotCount: number) {
+  setLevel(w: number, h: number, palette: string[], slotCount: number, crates: Crate[] = [], keys: Key[] = []) {
     const sizeChanged = w !== this.w || h !== this.h || !this.cubeMesh;
     this.w = w;
     this.h = h;
@@ -163,22 +162,22 @@ export class Stage {
       this.scene.add(this.edge);
     }
 
-    // 画板下方：回收口，再往下是槽位
+    for (const p of [...this.crates, ...this.keys]) { this.scene.remove(p.obj); p.obj.traverse((o) => { if (o instanceof THREE.Mesh) disposeMesh(o); }); }
+    this.crates = crates.map((b) => this.addProp(crateModel(b, this.palette[b.color]), this.wx(b.x) + (b.w - 1) / 2, this.wz(b.y) + (b.h - 1) / 2));
+    this.keys = keys.map((key) => {
+      let x = 0, z = 0;
+      for (const c of key.cells) { x += this.wx(c % w); z += this.wz((c / w) | 0); }
+      return this.addProp(keyModel(key.hex), x / key.cells.length, z / key.cells.length);
+    });
+    const keyCells = new Set(keys.flatMap((key) => key.cells));
+    this.keyCells = keyCells;
+
+    // 画板下方：回收口，再往下是槽位（位置见 placeSlots）
     const gap = Math.max(2.2, Math.min(4, w * 0.12));
     this.holeZ = 0.8 + gap;
-    const spacing = Math.min(4, Math.max(2.4, (w + 2) / 5));
-    this.padSize = Math.max(1.3, Math.min(2.1, spacing * 0.55));
-    this.slotZ = this.holeZ + gap + 1.6;
-    this.slotX = [];
-    for (let s = 0; s < 5; s++) {
-      const x = (s - (this.slotCount - 1) / 2) * spacing;
-      this.slotX.push(x);
-      const pad = this.pads[s];
-      pad.visible = s < this.slotCount;
-      pad.scale.set(this.padSize, 1, this.padSize);
-      pad.position.set(x, 0.15, this.slotZ + 0.9);
-    }
     this.hole.position.set(this.holeX, 0, this.holeZ);
+    this.slotZ = this.holeZ + gap;
+    this.slotX = Array.from({ length: 5 }, (_, s) => (s - 2) * 4);
     this.fit();
   }
 
@@ -190,7 +189,7 @@ export class Stage {
     for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) {
       const i = r * w + c;
       const v = cell(i);
-      if (v === -2) {
+      if (v === -2 && !this.keyCells.has(i)) {
         m4.makeTranslation(this.wx(c), 0.36, this.wz(r));
         walls.setMatrixAt(i, m4);
         // 每块石头深浅略有不同
@@ -210,6 +209,41 @@ export class Stage {
     if (walls.instanceColor) walls.instanceColor.needsUpdate = true;
   }
 
+  private addProp(obj: THREE.Group, x: number, z: number): Prop {
+    obj.position.set(x, 0, z);
+    this.scene.add(obj);
+    return { obj, x, z, gone: 0 };
+  }
+  /** 换关、撤销后：哪些木箱和钥匙还在 */
+  syncProps(crateShut: (k: number) => boolean, keyWaiting: (k: number) => boolean) {
+    this.crates.forEach((p, k) => { p.gone = crateShut(k) ? 0 : 1; });
+    this.keys.forEach((p, k) => { p.gone = keyWaiting(k) ? 0 : 1; });
+    this.poseProps();
+  }
+  openCrate(k: number) { this.crates[k].gone = Math.max(this.crates[k].gone, 1e-3); }
+  takeKey(k: number) { this.keys[k].gone = Math.max(this.keys[k].gone, 1e-3); }
+  cratePos(k: number) { return this.crates[k]; }
+  keyPos(k: number) { return this.keys[k]; }
+  update(dt: number) {
+    if (!this.crates.length && !this.keys.length) return;
+    this.clock += dt;
+    for (const p of [...this.crates, ...this.keys]) if (p.gone > 0 && p.gone < 1) p.gone = Math.min(1, p.gone + dt / POP_TIME);
+    this.poseProps();
+  }
+  private poseProps() {
+    for (const p of this.crates) {
+      p.obj.visible = p.gone < 1;
+      p.obj.scale.setScalar(Math.max(0.001, 1 - p.gone));
+      p.obj.position.y = p.gone * 3;
+    }
+    this.keys.forEach((p, k) => {
+      p.obj.visible = p.gone < 1;
+      p.obj.scale.setScalar(Math.max(0.001, 1 - p.gone) * (1 + p.gone));
+      p.obj.position.y = 0.75 + Math.sin(this.clock * 2.4 + k) * 0.12 + p.gone * 4;
+      p.obj.rotation.y = Math.sin(this.clock * 1.3 + k * 2) * 0.25;
+    });
+  }
+
   hideCube(i: number) {
     const mesh = this.cubeMesh!;
     mesh.setMatrixAt(i, Stage.zeroM4);
@@ -217,9 +251,6 @@ export class Stage {
   }
 
   /** 槽位底座颜色：-1 = 空 */
-  setPadColor(s: number, color: number) {
-    this.padMats[s].color.copy(color < 0 ? this.padEmpty : this.palette[color]);
-  }
 
   resize(width: number, height: number) {
     this.viewW = Math.max(1, width);
@@ -228,25 +259,25 @@ export class Stage {
     this.fit();
   }
 
-  /** 让画板 + 回收口 + 槽位刚好装进画布：按关键点的实际投影迭代调整距离和注视点 */
+  /** 让画板 + 回收口刚好装进画布里槽位格子上方的地方：按关键点的实际投影迭代调整距离和注视点 */
   fit() {
     const cam = this.camera;
     cam.aspect = this.viewW / this.viewH;
     const tilt = THREE.MathUtils.degToRad(60);
-    const zMin = -this.h - 2.2, zMax = this.slotZ + 0.9 + this.padSize / 2 + 0.5;
-    const halfW = Math.max(this.w / 2 + 1.65, (this.slotX[this.slotCount - 1] ?? 0) + this.padSize / 2 + 0.3);
+    const zMin = -this.h - 2.2, zMax = this.holeZ + 2.2;
+    const halfW = this.w / 2 + 1.65;
     const pts = [
       [-halfW, 0.45, zMin], [halfW, 0.45, zMin], [-halfW, 0.45, 0.8], [halfW, 0.45, 0.8],
-      [-halfW, 0, zMax], [halfW, 0, zMax], [0, 1.6, this.slotZ - 0.5],
+      [-halfW, 0, zMax], [halfW, 0, zMax],
     ];
     const tanV = Math.tan(THREE.MathUtils.degToRad(cam.fov / 2));
     let d = Math.max((zMax - zMin) * 0.5 / tanV, halfW / (tanV * cam.aspect)) + 4;
     let cz = (zMin + zMax) / 2;
     const target = new THREE.Vector3();
     const v = this.v3;
-    // 上下留一点边（顶部给画框阴影，底部给槽位数字）
-    const marginX = 0.94, marginTop = 0.95, marginBot = 0.9;
-    for (let it = 0; it < 12; it++) {
+    // 上边留一点给画框阴影，下边空出槽位格子
+    const marginX = 0.94, top = 0.95, bottom = -1 + (2 * this.seatRoom) / this.viewH;
+    for (let it = 0; it < 24; it++) {
       target.set(0, 0, cz);
       cam.position.set(0, Math.sin(tilt) * d, cz + Math.cos(tilt) * d);
       cam.lookAt(target);
@@ -258,12 +289,22 @@ export class Stage {
         minX = Math.min(minX, v.x); maxX = Math.max(maxX, v.x);
         minY = Math.min(minY, v.y); maxY = Math.max(maxY, v.y);
       }
-      // 把内容在竖直方向居中（按上下留边加权），再按需要的缩放调距离
-      const midY = (maxY / marginTop + minY / marginBot) / 2;
+      // 把内容在竖直方向居中，再按需要的缩放调距离
+      const midY = (maxY + minY) / 2 - (top + bottom) / 2;
       cz += -midY * (zMax - zMin) / Math.max(0.1, maxY - minY) * 0.9;
-      const need = Math.max(maxX / marginX, -minX / marginX, maxY / marginTop, -minY / marginBot);
+      const need = Math.max(maxX / marginX, -minX / marginX, (maxY - minY) / Math.max(0.2, top - bottom));
       d *= 0.35 + 0.65 * need;
     }
+  }
+
+  /** 格子在画布里的位置定了以后：反推机器人出来的地方（格子上沿 y、每格中心 xs，CSS 像素） */
+  placeSlots(xs: number[], y: number) {
+    const p = { x: 0, y: 0 };
+    let lo = this.holeZ, hi = this.holeZ + 60;
+    for (let k = 0; k < 30; k++) { const mid = (lo + hi) / 2; this.project(0, 0, mid, p); if (p.y < y) lo = mid; else hi = mid; }
+    this.slotZ = lo;
+    const x0 = this.project(0, 0, lo, p).x, perUnit = this.project(1, 0, lo, p).x - x0;
+    this.slotX = xs.map((x) => (x - x0) / perUnit);
   }
 
   /** 世界坐标 → 画布内的 CSS 像素 */
@@ -275,6 +316,41 @@ export class Stage {
   }
 
   render() { this.renderer.render(this.scene, this.camera); }
+}
+
+/** 木箱：棕色箱盖 + 一圈要的颜色的边 + 十字条，正好盖住那块格子 */
+function crateModel(b: Crate, color: THREE.Color): THREE.Group {
+  const g = new THREE.Group();
+  const add = (w: number, h: number, d: number, x: number, y: number, z: number, c: THREE.ColorRepresentation) => {
+    const m = new THREE.Mesh(new RoundedBoxGeometry(w, h, d, 2, Math.min(w, h, d) * 0.2), new THREE.MeshLambertMaterial({ color: c }));
+    m.position.set(x, y, z);
+    g.add(m);
+  };
+  const W = b.w, D = b.h, H = 0.9, t = 0.32;
+  add(W, H, D, 0, H / 2, 0, '#9a6238');
+  for (let k = 1; k < Math.floor(W / 2); k++) add(0.08, 0.06, D - 0.8, -W / 2 + (k * W) / Math.floor(W / 2), H, 0, '#7c4a26'); // 木板缝
+  for (const s of [-1, 1]) {
+    add(W - 0.3, 0.2, t, 0, H, s * (D / 2 - 0.35), color);
+    add(t, 0.2, D - 0.3, s * (W / 2 - 0.35), H, 0, color);
+  }
+  add(W - 0.6, 0.16, t * 0.8, 0, H, 0, color);
+  add(t * 0.8, 0.16, D - 0.6, 0, H, 0, color);
+  return g;
+}
+
+/** 钥匙：平放着，圆环朝上方，约 2×3 格大 */
+function keyModel(hex: string): THREE.Group {
+  const g = new THREE.Group();
+  const add = (geo: THREE.BufferGeometry, x: number, z: number) => {
+    const m = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color: hex, emissive: hex, emissiveIntensity: 0.25 }));
+    m.position.set(x, 0, z);
+    g.add(m);
+  };
+  add(new THREE.TorusGeometry(0.58, 0.24, 10, 24).rotateX(Math.PI / 2), 0, -0.75);
+  add(new RoundedBoxGeometry(0.38, 0.38, 1.7, 2, 0.12), 0, 0.65);
+  add(new RoundedBoxGeometry(0.6, 0.34, 0.3, 2, 0.08), 0.4, 0.85);
+  add(new RoundedBoxGeometry(0.6, 0.34, 0.3, 2, 0.08), 0.4, 1.35);
+  return g;
 }
 
 function disposeMesh(m: THREE.Mesh) {

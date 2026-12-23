@@ -9,6 +9,7 @@
 // 画面上的方块（vis）落后于引擎：引擎已经拆掉、但机器人还没搬走的块仍然显示。
 import * as THREE from 'three';
 import type { Claim, Game } from '../core/game.ts';
+import { crateCells } from '../core/level.ts';
 import { BOT_SCALE, MAX_BOTS, Stage } from './stage.ts';
 
 const PER_SLOT = 20; // 每个槽位最多同时在干活的机器人
@@ -41,10 +42,15 @@ interface Bot {
 
 export interface CrewEvents {
   onPickup(cell: number): void;
+  /** 画面上拿到了第 k 把钥匙 */
+  onKey(k: number): void;
+  /** 画面上第 k 个木箱还差几块（0 = 刚刚开了） */
+  onCrate(k: number, left: number): void;
 }
 
 /** 槽位在画面上显示的内容 */
-export interface SlotView { color: number; num: number }
+/** num = 0：这张已经拆完，在等同组的其他牌；group = 属于第几组绑定牌（-1 = 没绑；同组的槽位一定挨着） */
+export interface SlotView { color: number; num: number; group: number }
 
 export class Crew {
   private bots: Bot[] = [];
@@ -57,6 +63,9 @@ export class Crew {
   /** 画面槽位 V 绑定的引擎槽位（-1 = 没有） */
   private vLogical = new Int32Array(5).fill(-1);
   private vColor = new Int32Array(5).fill(-1);
+  /** 画面槽位属于第几组绑定牌（linkHold），-1 = 没绑。整组都搬完才一起空出来 */
+  private vGroup = new Int32Array(5).fill(-1);
+  private groups = 0;
   /** 每个画面槽位的任务队列（可以不按顺序领），qHead 之前的都已经派出去了 */
   private queues: Task[][] = [[], [], [], [], []];
   private qHead = new Int32Array(5);
@@ -72,6 +81,10 @@ export class Crew {
   private takenCell = new Uint8Array(0);
   /** 每个格子有几个机器人在排队（排队的人尽量各占一格） */
   private waitAt = new Uint8Array(0);
+  /** 画面上还被木箱盖着的格子：下面的块先不派人去搬 */
+  private covered = new Uint8Array(0);
+  /** 画面上每个木箱还差几块。跟着机器人实际拿起的块走，比引擎晚开 */
+  private crateLeft: number[] = [];
   private visLeft = 0;
   get blocksLeft() { return this.visLeft; }
 
@@ -127,21 +140,33 @@ export class Crew {
     this.bind.fill(-1);
     this.vLogical.fill(-1);
     this.vColor.fill(-1);
+    this.vGroup.fill(-1);
+    // 没拿到的钥匙算挡路（vis = 1），拿到时再清掉
+    game.level.keys?.forEach((key, k) => { if (game.keyWaiting(k)) for (const c of key.cells) this.vis[c] = 1; });
+    this.covered = new Uint8Array(n);
+    this.crateLeft = (game.level.crates ?? []).map((b, k) => {
+      const left = game.crateLeft(k);
+      if (left > 0) for (const c of crateCells(b, game.w)) this.covered[c] = 1;
+      return left;
+    });
     this.qHead.fill(0);
     this.untaken.fill(0);
     this.queues = [[], [], [], [], []];
     const slots = game.slots();
-    for (let s = 0; s < 5; s++) {
-      const sl = slots[s];
-      if (sl) { this.bind[s] = s; this.vLogical[s] = s; this.vColor[s] = sl.color; }
-      this.slotReadyAt[s] = this.clock;
-      this.spawnCd[s] = 0;
-    }
+    for (let s = 0; s < 5; s++) { this.slotReadyAt[s] = this.clock; this.spawnCd[s] = 0; }
+    // 同组的绑定牌挨着放；其余按引擎槽位的顺序从左往右
+    const first = (l: number) => { const link = slots[l]!.link; return link === undefined ? l : slots.findIndex((o) => o?.link === link); };
+    slots.map((_, l) => l).filter((l) => slots[l]).sort((a, b) => first(a) - first(b) || a - b).forEach((l, v) => {
+      const sl = slots[l]!;
+      this.bind[l] = v; this.vLogical[v] = l; this.vColor[v] = sl.color;
+      if (sl.link !== undefined) this.vGroup[v] = sl.link;
+    });
+    this.groups = 1000; // 新的一组从这里往上编号，不和关卡里的编号撞
     const st = this.stage;
-    this.hx0 = -Math.max(st.w / 2, Math.abs(st.slotX[0] ?? 0) + st.padSize) - 4;
+    this.hx0 = -Math.max(st.w / 2, Math.abs(st.slotX[0] ?? 0) + 2) - 8; // 多留一些：转屏后槽位会挪
     this.hz0 = -2;
     this.hcols = Math.ceil((-this.hx0 * 2) / this.HASH);
-    this.hrows = Math.ceil((st.slotZ + 6 - this.hz0) / this.HASH);
+    this.hrows = Math.ceil((st.slotZ + 20 - this.hz0) / this.HASH);
     this.hashHead = new Int32Array(this.hcols * this.hrows);
     this.writeInstances();
   }
@@ -151,10 +176,16 @@ export class Crew {
   /** 画面槽位 V 还连着引擎里一张没拆完的牌 */
   private holdsLogical(v: number) {
     const l = this.vLogical[v];
-    return l >= 0 && this.bind[l] === v && this.game!.slots()[l] !== null;
+    return l >= 0 && this.bind[l] === v && (this.game!.slots()[l]?.remaining ?? 0) > 0;
   }
   /** 画面槽位是否被占着：牌还在飞、还有任务没派出去、或者引擎里这张牌还没认领完 */
   private busySlot(v: number) {
+    if (this.working(v)) return true;
+    const g = this.vGroup[v];
+    if (g >= 0) for (let o = 0; o < 5; o++) if (this.vGroup[o] === g && this.working(o)) return true;
+    return false;
+  }
+  private working(v: number) {
     return this.clock < this.slotReadyAt[v] || this.pending(v) > 0 || this.holdsLogical(v);
   }
   /** 有没有空的画面槽位可以放新牌 */
@@ -169,23 +200,63 @@ export class Crew {
     if (!this.busySlot(v)) return null;
     const l = this.vLogical[v];
     const extra = this.holdsLogical(v) ? this.game!.slots()[l]!.remaining : 0;
-    return { color: this.vColor[v], num: this.pending(v) + extra };
+    return { color: this.vColor[v], num: this.pending(v) + extra, group: this.vGroup[v] };
   }
 
-  /** 引擎刚把一张牌放进槽位 L：选一个空的画面槽位（优先同号），delay 秒后（牌飞到位）开始派人 */
-  bindSlot(l: number, color: number, delay: number): number {
-    // 引擎槽位 L 刚放进新牌；之前绑在 L 上的画面槽位属于上一张（已认领完的）牌，先解开，
-    // 否则它会被误认为"还连着引擎里没拆完的牌"
-    this.bind[l] = -1;
-    let v = -1;
-    if (l < this.stage.slotCount && !this.busySlot(l)) v = l;
-    else for (let k = 0; k < this.stage.slotCount; k++) if (!this.busySlot(k)) { v = k; break; }
-    if (v < 0) throw new Error('No free slot on screen');
+  /**
+   * 引擎刚在这些槽位放了新牌：先把它们和旧的画面槽位都解开，再逐个 bindSlot。
+   * 绑定牌一次放两张，不先一起解开的话，第二张会让旧的画面槽位（以及和它绑着的那个）看起来还占着。
+   */
+  release(engineSlots: number[]) { for (const l of engineSlots) this.bind[l] = -1; }
+
+  /**
+   * 给 n 张牌挑空的画面槽位（从左往右）。together = 绑在一起，必须挨着：没有连着的空位时，
+   * 已有的牌往左挪拢，空位就都到右边了。moved[新位置] = 原来的位置（没挪过 = null）。
+   */
+  seat(n: number, together: boolean): { seats: number[]; moved: number[] | null } {
+    const free: number[] = [];
+    for (let v = 0; v < this.stage.slotCount; v++) if (!this.busySlot(v)) free.push(v);
+    if (free.length < n) throw new Error('No free slot on screen');
+    if (!together) return { seats: free.slice(0, n), moved: null };
+    const at = free.findIndex((v, i) => free[i + n - 1] === v + n - 1);
+    if (at >= 0) return { seats: free.slice(at, at + n), moved: null };
+    const moved = this.packLeft(free);
+    const start = this.stage.slotCount - free.length;
+    return { seats: free.map((_, i) => start + i).slice(0, n), moved };
+  }
+  private packLeft(free: number[]): number[] {
+    const from: number[] = [];
+    for (let v = 0; v < 5; v++) if (!free.includes(v) && v < this.stage.slotCount) from.push(v);
+    from.push(...free);
+    for (let v = this.stage.slotCount; v < 5; v++) from.push(v);
+    const to = from.map((_, v) => from.indexOf(v));
+    for (const a of [this.vLogical, this.vColor, this.vGroup, this.qHead, this.untaken, this.slotReadyAt, this.spawnCd]) {
+      const old = Array.from(a);
+      from.forEach((o, v) => { a[v] = old[o]; });
+    }
+    const queues = this.queues;
+    this.queues = from.map((o) => queues[o]);
+    for (let l = 0; l < 5; l++) if (this.bind[l] >= 0) this.bind[l] = to[this.bind[l]];
+    for (let k = 0; k < this.used; k++) {
+      const b = this.bots[k];
+      if (b.mode === M.Off) continue;
+      const v = to[b.slot];
+      if (v !== b.slot && (b.mode === M.Pop || b.mode === M.Idle)) b.x += this.stage.slotX[v] - this.stage.slotX[b.slot];
+      b.slot = v;
+    }
+    return from;
+  }
+
+  /** 引擎刚把一张牌放进槽位 L，画面上放在 v（seat 挑的）：delay 秒后（牌飞到位）开始派人 */
+  bindSlot(l: number, v: number, color: number, delay: number) {
     // 这个画面槽位上还在等活的旧机器人先散掉
     for (let k = 0; k < this.used; k++) {
       const b = this.bots[k];
       if (b.slot === v && (b.mode === M.Idle || b.mode === M.Pop)) { b.mode = M.Sink; b.t = 0; }
     }
+    // 这个槽位空着 = 它原来那一整组都搬完了，整组一起解散
+    const old = this.vGroup[v];
+    if (old >= 0) for (let o = 0; o < 5; o++) if (this.vGroup[o] === old) this.vGroup[o] = -1;
     this.bind[l] = v;
     this.vLogical[v] = l;
     this.vColor[v] = color;
@@ -193,8 +264,10 @@ export class Crew {
     this.qHead[v] = 0;
     this.untaken[v] = 0;
     this.slotReadyAt[v] = this.clock + delay;
-    return v;
   }
+
+  /** 刚放进来的一组绑定牌：这几个画面槽位绑在一起 */
+  linkSlots(seats: number[]) { this.groups++; for (const v of seats) this.vGroup[v] = this.groups; }
 
   /** settleClaims() 的结果：按引擎槽位分到对应画面槽位的队列 */
   enqueue(claims: Claim[]) {
@@ -308,6 +381,11 @@ export class Crew {
             st.hideCube(cell);
             b.carry = true;
             this.events.onPickup(cell);
+            this.feedCrates(b.claim!.color);
+            for (const key of b.claim!.keys ?? []) {
+              for (const c of game.level.keys![key].cells) this.vis[c] = 0;
+              this.events.onKey(key);
+            }
           }
           break;
         }
@@ -342,6 +420,16 @@ export class Crew {
     this.separate(dt);
   }
 
+  /** 搬走了一块这种颜色：对应的木箱少一块，够了就开 */
+  private feedCrates(color: number) {
+    this.game!.level.crates?.forEach((crate, k) => {
+      if (crate.color !== color || this.crateLeft[k] <= 0) return;
+      const left = --this.crateLeft[k];
+      if (left === 0) for (const c of crateCells(crate, this.game!.w)) this.covered[c] = 0;
+      this.events.onCrate(k, left);
+    });
+  }
+
   /** 从机器人前面开始，第一个还没被搬走的块所在的路点下标；全空返回 -1 */
   private firstBlocked(b: Bot) {
     const path = b.claim!.path, vis = this.vis;
@@ -373,9 +461,9 @@ export class Crew {
     if (k >= MAX_BOTS) return false;
     const st = this.stage;
     const b = this.bots[k];
-    const a = Math.random() * Math.PI * 2, r = Math.sqrt(Math.random()) * st.padSize * 0.55;
+    const a = Math.random() * Math.PI * 2, r = Math.sqrt(Math.random()) * 0.9;
     b.homeX = st.slotX[v] + Math.cos(a) * r;
-    b.homeZ = st.slotZ - 0.2 + Math.sin(a) * r * 0.6;
+    b.homeZ = st.slotZ + 0.2 + Math.sin(a) * r * 0.6;
     b.x = b.homeX; b.z = b.homeZ; b.yaw = Math.PI;
     b.mode = M.Pop; b.t = 0; b.scale = 0; b.drop = 0; b.carry = false; b.claim = null;
     b.slot = v;
@@ -397,6 +485,7 @@ export class Crew {
    * 1 = 挡路的块都已经有机器人去搬了：走进去排队；0 = 还有挡路的块没人管，先不派。
    */
   private readiness(c: Claim) {
+    if (this.covered[c.cell]) return 0; // 木箱在画面上还没打开
     const vis = this.vis, com = this.committed, tk = this.takenCell;
     let r = 2;
     for (const p of c.path) {

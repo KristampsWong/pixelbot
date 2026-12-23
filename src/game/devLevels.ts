@@ -1,6 +1,6 @@
 // 开发用关卡：public/levels.json 还没生成时，用 public/samples/levels.json 的样图凑出能玩的关卡。
 // 做法：从底边开始一层层"剥"画板（每一轮拆掉所有露出来的方块），得到每块的拆除先后；
-// 每种颜色按先后切成 ≤40 的牌，所有牌按"最后一块的先后"排序，轮流发进 4 列（每列 [0] 在最前面）。
+// 每种颜色按先后切成 ≤40 的牌，所有牌按"最后一块的先后"排序，轮流发进 5 列（每列 [0] 在最前面）。
 import { encodeCells } from '../core/level.ts';
 import type { LevelData, Tile } from '../core/types.ts';
 
@@ -8,7 +8,7 @@ export interface SampleLevel { w: number; h: number; palette: string[]; cells: n
 export interface SamplesFile { samples: { name: string; level: SampleLevel }[] }
 
 const MAX_TILE = 40;
-const COLUMNS = 4;
+const COLUMNS = 5;
 
 /** 每块方块的拆除先后（越小越早），空格子 = -1 */
 export function peelOrder(w: number, h: number, cells: ArrayLike<number>): Int32Array {

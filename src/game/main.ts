@@ -37,55 +37,217 @@ let endAt = -1; // 什么时候弹结算
 let endShown = false;
 
 const stage = new Stage(stageEl);
-const crew = new Crew(stage, { onPickup: () => updateLeft() });
+const crew = new Crew(stage, {
+  onPickup: () => updateLeft(),
+  onKey: (k) => { stage.takeKey(k); openLock(k); },
+  onCrate: (k, left) => { setCrateTag(k, left); if (left === 0) stage.openCrate(k); },
+});
 
-// 槽位标签（HTML，按投影位置摆在底座前沿）
-const tags: HTMLDivElement[] = [];
-const tagColor = new Int32Array(5).fill(-2);
-const tagNum = new Int32Array(5).fill(-2);
-for (let s = 0; s < 5; s++) {
-  const el = document.createElement('div');
-  el.className = 'tag';
-  el.hidden = true;
-  tagsEl.appendChild(el);
-  tags.push(el);
+// 木箱上的数字：还要搬走几块这种颜色
+const crateTags: HTMLDivElement[] = [];
+function clearCrateTags() { for (const el of crateTags) el.remove(); crateTags.length = 0; }
+function buildCrateTags() {
+  clearCrateTags();
+  game?.level.crates?.forEach((crate, k) => {
+    const el = document.createElement('div');
+    el.className = 'crate-tag';
+    const hex = game!.palette[crate.color];
+    el.style.background = hex;
+    el.style.color = textColor(hex);
+    tagsEl.appendChild(el);
+    crateTags.push(el);
+    setCrateTag(k, game!.crateLeft(k));
+  });
+  placeCrateTags();
+}
+function setCrateTag(k: number, left: number) {
+  crateTags[k].textContent = String(left);
+  crateTags[k].hidden = left <= 0;
+}
+function placeCrateTags() {
+  crateTags.forEach((el, k) => {
+    const p = stage.cratePos(k);
+    stage.project(p.x, 1, p.z, tmpPt);
+    el.style.left = `${tmpPt.x.toFixed(1)}px`;
+    el.style.top = `${tmpPt.y.toFixed(1)}px`;
+  });
 }
 const tmpPt = { x: 0, y: 0 };
+/** 每个槽位里的牌该放在哪（窗口坐标，中心点 + 大小） */
+interface Box { x: number; y: number; w: number; h: number }
+const seatBox: Box[] = [];
+/** 空槽位的格子：和牌一样的形状，比牌大一圈，牌放进去正好露出一圈边 */
+const seatEls = Array.from({ length: 5 }, () => {
+  const el = document.createElement('div');
+  el.className = 'seat';
+  tagsEl.appendChild(el);
+  return el;
+});
+const SEAT_RIM = 4, SEAT_GAP = 14;
+/** 摆槽位格子：大小 = 牌区里的牌；牌区在下面时和 5 列一一对齐，在右边时在画板下方居中排开 */
 function placeTags() {
-  for (let s = 0; s < 5; s++) {
-    stage.project(stage.slotX[s] ?? 0, 0.32, stage.slotZ + 0.9 + stage.padSize * 0.12, tmpPt);
-    tags[s].style.left = `${tmpPt.x.toFixed(1)}px`;
-    tags[s].style.top = `${tmpPt.y.toFixed(1)}px`;
-  }
-}
-function slotScreenPos(s: number) {
-  const r = stageEl.getBoundingClientRect();
-  stage.project(stage.slotX[s], 0.3, stage.slotZ + 0.9, tmpPt);
-  return { x: r.left + tmpPt.x, y: r.top + tmpPt.y };
+  const r = stageEl.getBoundingClientRect(), tile = tileEls[0]?.[0];
+  if (!tile || !r.width) return;
+  const w = tile.offsetWidth, h = tile.offsetHeight, n = stage.slotCount;
+  stage.seatRoom = h + SEAT_RIM + SEAT_GAP + 10;
+  stage.fit();
+  const y = r.height - SEAT_GAP - SEAT_RIM - h / 2;
+  const below = trayEl.getBoundingClientRect().top >= r.bottom - 2;
+  const xs = Array.from({ length: 5 }, (_, v) => {
+    if (below && colEls.length === n && v < n) { const c = colEls[v].getBoundingClientRect(); return c.left + c.width / 2 - r.left; }
+    return r.width / 2 + (v - (n - 1) / 2) * Math.min(w * 1.28, (r.width - 24) / n);
+  });
+  stage.placeSlots(xs, y - h / 2);
+  seatEls.forEach((el, v) => {
+    seatBox[v] = { x: r.left + xs[v], y: r.top + y, w, h };
+    el.hidden = v >= n;
+    el.style.left = `${xs[v] - w / 2 - SEAT_RIM}px`;
+    el.style.top = `${y - h / 2 - SEAT_RIM}px`;
+    el.style.width = `${w + SEAT_RIM * 2}px`;
+    el.style.height = `${h + SEAT_RIM * 2}px`;
+  });
+  placeCrateTags();
 }
 
-/** 槽位显示（画面槽位，跟着机器人出发往下减）：牌飞到之前保持原样；只改有变化的那一个 */
-function refreshSlots() {
+// ---------------------------------------------------------------- 绑定牌之间的连接
+/**
+ * 每张牌中间一个圆钮，伸出一根和自己同色的杆子，和另一张牌的杆子在两张牌的缝隙中间接上。
+ * 杆子是牌的子元素，牌怎么动它就怎么动；这里只管每根杆子朝哪、多长（vx, vy = 牌自己坐标里的终点）。
+ */
+const ARM = 0.27; // 杆子粗细（占牌高）
+function setArms(el: HTMLElement, ends: { vx: number; vy: number; stub?: boolean }[], thick: number) {
+  const arms = el.querySelectorAll<HTMLElement>(':scope > .arm');
+  for (let k = arms.length; k < ends.length; k++) { const a = document.createElement('i'); a.className = 'arm'; el.prepend(a); }
+  const list = el.querySelectorAll<HTMLElement>(':scope > .arm');
+  list.forEach((a, k) => {
+    a.hidden = k >= ends.length;
+    if (a.hidden) return;
+    const { vx, vy, stub } = ends[k];
+    a.classList.toggle('stub', !!stub);
+    a.style.width = `${(Math.hypot(vx, vy) + 0.5).toFixed(1)}px`;
+    a.style.height = `${thick.toFixed(1)}px`;
+    a.style.marginTop = `${(-thick / 2).toFixed(1)}px`;
+    a.style.transform = `rotate(${Math.atan2(vy, vx).toFixed(4)}rad)`;
+  });
+  let knob = el.querySelector<HTMLElement>(':scope > .knob');
+  if (!knob) { knob = document.createElement('i'); knob.className = 'knob'; el.querySelector(':scope > .num')?.before(knob); }
+  knob.style.width = knob.style.height = `${(thick * 1.75).toFixed(1)}px`;
+}
+/** 从 a 的中心走向 b 的中心，走到两张牌之间缝隙的中点时占全程的比例 */
+function meetAt(a: Box, b: Box) {
+  const dx = Math.abs(b.x - a.x) || 1e-6, dy = Math.abs(b.y - a.y) || 1e-6;
+  const leave = Math.min(1, a.w / 2 / dx, a.h / 2 / dy), enter = 1 - Math.min(1, b.w / 2 / dx, b.h / 2 / dy);
+  return (leave + enter) / 2;
+}
+
+// ---------------------------------------------------------------- 槽位里的牌
+/**
+ * 点了牌以后，牌自己从牌区飞进槽位，并一直留在那里，直到拆完弹走。
+ * 绑定牌连着杆子一起飞、一起待着、一起弹走；先拆完的没有数字，但还占着位置。
+ */
+interface Piece {
+  el: HTMLDivElement; num: HTMLSpanElement;
+  v: number; shownNum: number; group: number;
+  box: Box; font: number;
+  from: Box; fromFont: number; t: number; delay: number; dur: number; // 正在从 from 移到槽位；t >= dur = 已经到了
+  land: number; // 落地后压一下的计时
+  out: number; // 弹走的计时，-1 = 还在
+}
+const pieces: Piece[] = [];
+const LAND_TIME = 0.16, OUT_TIME = 0.32, SLIDE_TIME = 0.24;
+function pieceAt(v: number) { return pieces.find((p) => p.v === v && p.out < 0); }
+function addPiece(color: number, count: number, v: number, group: number, from: { box: Box; font: number; delay: number } | null): Piece {
+  const el = document.createElement('div');
+  el.className = 'tile piece';
+  styleTile(el, { color, count });
+  flyEl.appendChild(el);
+  const seat = seatBox[v], font = seat.w * 0.42;
+  const p: Piece = {
+    el, num: el.querySelector('.num')!, v, shownNum: count, group,
+    box: { ...(from?.box ?? seat) }, font: from?.font ?? font, from: from?.box ?? seat, fromFont: from?.font ?? font,
+    t: from ? 0 : 1, delay: from?.delay ?? 0, dur: from ? FLY_TIME : 0, land: LAND_TIME, out: -1,
+  };
+  pieces.push(p);
+  return p;
+}
+function clearPieces() { for (const p of pieces) p.el.remove(); pieces.length = 0; for (const b of flyEl.querySelectorAll('.burst')) b.remove(); }
+function movePiece(p: Piece, v: number) {
+  p.v = v;
+  p.from = { ...p.box }; p.fromFont = p.font; p.t = 0; p.delay = 0; p.dur = SLIDE_TIME;
+}
+/** 数字和去留跟着 crew 的槽位走 */
+function syncPieces() {
   if (!game) return;
-  for (let s = 0; s < 5; s++) {
-    if (crew.now < crew.slotReadyAt[s]) continue;
-    const view = s < stage.slotCount ? crew.slotView(s) : null;
-    const color = view ? view.color : -1, num = view ? view.num : -1;
-    if (color !== tagColor[s]) {
-      tagColor[s] = color;
-      stage.setPadColor(s, color);
-      tags[s].hidden = color < 0;
-      if (color >= 0) { const hex = game.palette[color]; tags[s].style.background = hex; tags[s].style.color = textColor(hex); }
+  for (let v = 0; v < stage.slotCount; v++) {
+    const view = crew.slotView(v);
+    let p = pieceAt(v);
+    if (!view) {
+      if (p) { p.out = 0; p.num.hidden = true; burst(p); }
+      continue;
     }
-    if (num !== tagNum[s]) {
-      const bump = tagNum[s] >= 0 && num >= 0;
-      tagNum[s] = num;
-      if (num >= 0) tags[s].textContent = String(num);
-      if (bump) { tags[s].classList.add('bump'); setTimeout(() => tags[s].classList.remove('bump'), 120); }
-    }
+    p ??= addPiece(view.color, view.num, v, view.group, null);
+    p.group = view.group;
+    if (view.num !== p.shownNum) { p.shownNum = view.num; p.num.textContent = String(view.num); }
+    p.num.hidden = view.num === 0 && view.group >= 0;
   }
 }
-function resetSlotCache() { tagColor.fill(-2); tagNum.fill(-2); }
+function burst(p: Piece) {
+  const b = document.createElement('div');
+  b.className = 'burst';
+  b.style.left = `${p.box.x}px`;
+  b.style.top = `${p.box.y - p.box.h * 0.45}px`;
+  for (let k = 0; k < 6; k++) {
+    const s = document.createElement('i'), a = (k / 6) * Math.PI * 2 + 0.4;
+    s.style.setProperty('--dx', `${(Math.cos(a) * p.box.w * 0.85).toFixed(0)}px`);
+    s.style.setProperty('--dy', `${(Math.sin(a) * p.box.h * 0.7).toFixed(0)}px`);
+    b.appendChild(s);
+  }
+  flyEl.appendChild(b);
+  setTimeout(() => b.remove(), 520);
+}
+const easeInOut = (u: number) => (u < 0.5 ? 2 * u * u : 1 - 2 * (1 - u) * (1 - u));
+function updatePieces(dt: number) {
+  for (let k = pieces.length - 1; k >= 0; k--) {
+    const p = pieces[k], seat = seatBox[p.v];
+    if (p.out >= 0) {
+      p.out += dt;
+      const u = p.out / OUT_TIME;
+      if (u >= 1) { p.el.remove(); pieces.splice(k, 1); continue; }
+      p.el.style.opacity = String(Math.min(1, 2 - 2 * u));
+      drawPiece(p, -p.box.h * 0.55 * Math.sin((u * Math.PI) / 2), 1 + 0.1 * u, 1 + 0.1 * u);
+      continue;
+    }
+    if (p.t < p.dur) {
+      p.t += dt;
+      const e = easeInOut(Math.max(0, Math.min(1, (p.t - p.delay) / (p.dur - p.delay))));
+      const mix = (a: number, b: number) => a + (b - a) * e;
+      p.box = { x: mix(p.from.x, seat.x), y: mix(p.from.y, seat.y), w: mix(p.from.w, seat.w), h: mix(p.from.h, seat.h) };
+      p.font = mix(p.fromFont, seat.w * 0.42);
+      if (p.t >= p.dur && p.dur === FLY_TIME) p.land = 0;
+    } else { p.box = { ...seat }; p.font = seat.w * 0.42; }
+    let sq = 0;
+    if (p.land < LAND_TIME) { p.land += dt; sq = Math.sin(Math.min(1, p.land / LAND_TIME) * Math.PI) * 0.08; }
+    drawPiece(p, sq * p.box.h * 0.5, 1 + sq * 0.6, 1 - sq);
+  }
+  // 杆子：同组相邻两张互相连着，跟着两张牌现在的位置走
+  for (const p of pieces) {
+    if (p.group < 0 || p.out >= 0) continue;
+    const ends = [-1, 1].flatMap((d) => {
+      const o = pieces.find((q) => q.v === p.v + d && q.group === p.group && q.out < 0);
+      if (!o) return [];
+      const m = meetAt(p.box, o.box);
+      return [{ vx: (o.box.x - p.box.x) * m, vy: (o.box.y - p.box.y) * m }];
+    });
+    setArms(p.el, ends, p.box.h * ARM);
+  }
+}
+function drawPiece(p: Piece, dy: number, sx: number, sy: number) {
+  const { x, y, w, h } = p.box, st = p.el.style;
+  st.width = `${w.toFixed(1)}px`;
+  st.height = `${h.toFixed(1)}px`;
+  st.fontSize = `${p.font.toFixed(1)}px`;
+  st.transform = `translate(${(x - w / 2).toFixed(1)}px, ${(y - h / 2 + dy).toFixed(1)}px) scale(${sx.toFixed(3)}, ${sy.toFixed(3)})`;
+}
 
 // ---------------------------------------------------------------- 牌区
 function textColor(hex: string) {
@@ -97,17 +259,33 @@ function styleTile(el: HTMLElement, t: Tile) {
   const hex = game!.palette[t.color];
   el.style.background = hex;
   el.style.color = textColor(hex);
-  el.textContent = String(t.count);
+  const num = document.createElement('span');
+  num.className = 'num';
+  num.textContent = String(t.count);
+  el.replaceChildren(num);
 }
 const colEls: HTMLDivElement[] = [];
 const colFront: (HTMLDivElement | null)[] = [];
 const colLen: number[] = [];
 const pickable: boolean[] = [];
+/**
+ * 画面上的牌列。引擎点牌后瞬间算完，锁在引擎里已经没了，但要等机器人真的走到钥匙旁边才让锁消失，
+ * 所以这里比引擎多留着那些"还没演到"的锁。锁后面的牌这段时间不能点。
+ */
+let shown: Tile[][] = [];
+function openLock(k: number) {
+  const c = shown.findIndex((col) => col.some((t) => t.lock === k));
+  if (c < 0) return;
+  slideCol(c, shown[c].findIndex((t) => t.lock === k), 1);
+  shown[c] = shown[c].filter((t) => t.lock !== k);
+  renderTray();
+}
+const LOCK_SVG = '<svg viewBox="0 0 24 28" aria-hidden="true"><path d="M6 13V9a6 6 0 0 1 12 0v4" fill="none" stroke="currentColor" stroke-width="3.6" stroke-linecap="round"/><rect x="2" y="11.5" width="20" height="15" rx="5" fill="currentColor"/><circle cx="12" cy="17.6" r="2.4" fill="#4a2f1b"/><rect x="10.9" y="18" width="2.2" height="5" rx="1.1" fill="#4a2f1b"/></svg>';
 /** 显示出来的牌：tileEls[列][第几张] */
 const tileEls: HTMLDivElement[][] = [];
-function renderTray(enterCols: number[] = []) {
+function renderTray(revealCols: number[] = []) {
   if (!game) return;
-  const cols = game.columns();
+  const cols = shown;
   trayEl.textContent = '';
   colEls.length = 0;
   colFront.length = 0;
@@ -117,26 +295,26 @@ function renderTray(enterCols: number[] = []) {
     const el = document.createElement('div');
     el.className = 'col';
     el.dataset.col = String(c);
-    const shown: HTMLDivElement[] = [];
+    const els: HTMLDivElement[] = [];
     for (let k = 0; k < COLS_SHOWN; k++) {
       const t = document.createElement('div');
       const tile = col[k];
       t.className = `tile ${k === 0 ? 'front' : `back b${k}`}`;
-      if (tile && tile.hidden && k > 0) {
+      if (tile && tile.lock !== undefined) {
+        t.classList.add('lock');
+        t.style.color = game!.level.keys![tile.lock].hex;
+        t.innerHTML = LOCK_SVG;
+      } else if (tile && tile.hidden && k > 0) {
         // 隐藏牌：排到最前面之前看不到颜色和数量
         t.classList.add('mystery');
-        t.textContent = '?';
+        t.innerHTML = '<span class="num">?</span>';
       } else if (tile) styleTile(t, tile);
       if (tile) {
         if (tile.link !== undefined) {
           t.classList.add('linked');
-          const b = document.createElement('span');
-          b.className = 'badge';
-          b.textContent = '🔗';
-          t.appendChild(b);
         }
         // 绑定牌的另一张还没排到最前面：锁住；若它还压在很远的下面，标出方向和距离
-        if (k === 0 && tile.link !== undefined && !game!.pickGroup(c)) {
+        if (k === 0 && tile.link !== undefined && !groupReady(c)) {
           t.classList.add('locked');
           const p = findLinkPartner(c);
           if (p && p.depth >= COLS_SHOWN) {
@@ -150,70 +328,98 @@ function renderTray(enterCols: number[] = []) {
           }
         }
       } else t.classList.add('empty');
-      if (k === 0 && enterCols.includes(c) && tile) t.classList.add(tile.hidden ? 'reveal' : 'enter');
+      if (k === 0 && revealCols.includes(c) && tile?.hidden) t.classList.add('reveal');
       el.appendChild(t);
-      shown.push(t);
+      els.push(t);
       if (k === 0) colFront.push(tile ? t : null);
     }
     trayEl.appendChild(el);
     colEls.push(el);
-    tileEls.push(shown);
+    tileEls.push(els);
     colLen.push(col.length);
     pickable.push(true);
   });
   refreshPickable(true);
-  requestAnimationFrame(placeLinkBars);
+  measureTray();
 }
 
-/** 相邻两列的绑定牌之间画链条（两张都显示出来时；不在同一排就斜着连） */
-function placeLinkBars() {
-  if (!game) return;
-  for (const old of trayEl.querySelectorAll('.link-bar')) old.remove();
-  const cols = game.columns();
-  const tr = trayEl.getBoundingClientRect();
-  for (let c = 0; c + 1 < cols.length; c++) {
-    for (let i = 0; i < COLS_SHOWN; i++) {
-      const a = cols[c][i];
-      if (!a || a.link === undefined) continue;
-      const j = cols[c + 1].slice(0, COLS_SHOWN).findIndex((t) => t.link === a.link);
-      if (j < 0) continue;
-      const ra = tileEls[c]?.[i]?.getBoundingClientRect(), rb = tileEls[c + 1]?.[j]?.getBoundingClientRect();
-      if (!ra || !rb) continue;
-      const inset = Math.min(18, ra.width * 0.18);
-      const x0 = ra.right - inset - tr.left, y0 = (ra.top + ra.bottom) / 2 - tr.top;
-      const x1 = rb.left + inset - tr.left, y1 = (rb.top + rb.bottom) / 2 - tr.top;
-      const bar = document.createElement('div');
-      bar.className = `link-bar${i > 0 && j > 0 ? ' back' : ''}`;
-      bar.style.left = `${x0}px`;
-      bar.style.top = `${y0}px`;
-      bar.style.width = `${Math.hypot(x1 - x0, y1 - y0)}px`;
-      bar.style.transformOrigin = '0 50%';
-      bar.style.transform = `rotate(${Math.atan2(y1 - y0, x1 - x0)}rad)`;
-      trayEl.appendChild(bar);
-    }
-  }
+/** 牌停稳后在牌区里的位置（中心点 + 大小） */
+const rest: Box[][] = [];
+const rowOpacity = (k: number) => (k === 0 ? 1 : k < COLS_SHOWN ? 0.78 : 0);
+/** 整列往上滑：第 from 张起，每张从往后 n 张的位置滑到现在的位置 */
+interface Slide { from: number; n: number; t: number }
+const slides = new Map<number, Slide>();
+function slideCol(c: number, from: number, n: number) { slides.set(c, { from, n, t: 0 }); }
+function measureTray() {
+  rest.length = 0;
+  tileEls.forEach((els) => rest.push(els.map((el) => {
+    let x = el.offsetWidth / 2, y = el.offsetHeight / 2;
+    for (let n: HTMLElement | null = el; n && n !== trayEl; n = n.offsetParent as HTMLElement | null) { x += n.offsetLeft; y += n.offsetTop; }
+    return { x, y, w: el.offsetWidth, h: el.offsetHeight };
+  })));
+  poseTray();
+}
+/** 第 c 列第 k 张停稳后的位置；没显示出来的往下推算 */
+function restAt(c: number, k: number): Box {
+  const r = rest[c], last = r.length - 1;
+  return k <= last ? r[k] : { ...r[last], y: r[last].y + (k - last) * (r[last].y - r[last - 1].y) };
+}
+/** 牌区里的牌按滑动进度摆好，再把绑定牌的杆子接上 */
+function poseTray() {
+  if (!game || !rest.length) return;
+  const now: Box[][] = rest.map((col, c) => col.map((r, k) => {
+    const s = slides.get(c), el = tileEls[c][k];
+    if (!s || k < s.from || !shown[c][k]) { el.style.transform = ''; el.style.opacity = ''; return r; }
+    const e = easeInOut(Math.min(1, s.t / SLIDE_TIME)), a = restAt(c, k + s.n);
+    const box = { ...r, y: a.y + (r.y - a.y) * e };
+    el.style.transform = `translateY(${(box.y - r.y).toFixed(1)}px)`;
+    const o0 = rowOpacity(k + s.n);
+    el.style.opacity = (o0 + (rowOpacity(k) - o0) * e).toFixed(2);
+    return box;
+  }));
+  const groups = new Map<number, { c: number; k: number }[]>();
+  shown.forEach((col, c) => col.forEach((t, k) => { if (t.link !== undefined) groups.set(t.link, [...(groups.get(t.link) ?? []), { c, k }]); }));
+  for (const at of groups.values()) at.forEach(({ c, k }, i) => {
+    if (k >= COLS_SHOWN) return;
+    const me = now[c][k];
+    const ends = [at[i - 1], at[i + 1]].flatMap((o) => {
+      if (!o) return [];
+      const other = o.k < COLS_SHOWN ? now[o.c][o.k] : restAt(o.c, o.k);
+      const dx = other.x - me.x, dy = other.y - me.y;
+      let m = meetAt(me, other);
+      // 另一张还没露出来：只伸出一小截，指着它的方向
+      if (o.k >= COLS_SHOWN) m = Math.min(1, me.w / 2 / (Math.abs(dx) || 1e-6), me.h / 2 / (Math.abs(dy) || 1e-6)) + (me.h * 0.22) / Math.hypot(dx, dy);
+      return [{ vx: dx * m, vy: dy * m, stub: o.k >= COLS_SHOWN }];
+    });
+    setArms(tileEls[c][k], ends, now[c][k].h * ARM);
+  });
+}
+function updateTray(dt: number) {
+  if (!slides.size) return;
+  for (const [c, s] of slides) { s.t += dt; if (s.t >= SLIDE_TIME) slides.delete(c); }
+  poseTray();
 }
 
-/** 锁住的绑定牌：它的另一张在相邻哪一列、还压着几张（depth）。两张绑定牌永远在相邻列。 */
+/** 锁住的绑定牌：同组还没排到最前面的那张在哪一列、前面压着几张（depth）。同列的一定相连，所以只看别的列 */
 function findLinkPartner(c: number): { col: number; depth: number } | null {
-  if (!game) return null;
-  const cols = game.columns();
-  const col = cols[c];
-  if (!col || !col.length) return null;
-  const link = col[0].link;
+  const link = shown[c]?.[0]?.link;
   if (link === undefined) return null;
-  for (const o of [c - 1, c + 1]) {
-    const oc = cols[o];
-    if (!oc) continue;
-    const depth = oc.findIndex((t) => t.link === link);
-    if (depth >= 0) return { col: o, depth };
+  for (let o = 0; o < shown.length; o++) {
+    const depth = o === c ? -1 : shown[o].findIndex((t) => t.link === link);
+    if (depth > 0) return { col: o, depth };
   }
   return null;
 }
 
-/** 能点：引擎允许，并且画面上的空槽位够（上一张牌的数字减到 0 才空出来；绑定牌要 2 个） */
+/** 引擎说能点，并且要拿走的牌在画面上也都露在最前面（没有被还没演完的锁挡着） */
+function groupReady(c: number): boolean {
+  const group = game?.pickGroup(c), tiles = game?.groupTiles(c);
+  return !!group && !!tiles && group.every((o, k) => shown[o][k - group.indexOf(o)] === tiles[k]);
+}
+
+/** 能点：引擎允许，并且画面上的空槽位够（上一张牌的数字减到 0 才空出来；绑定牌要够整组用） */
 function canTap(c: number) {
-  if (!game || !game.canPick(c)) return false;
+  if (!game || !game.canPick(c) || !groupReady(c)) return false;
   return crew.freeSlotCount() >= (game.pickGroup(c)?.length ?? 1);
 }
 function refreshPickable(force = false) {
@@ -226,40 +432,6 @@ function refreshPickable(force = false) {
   }
 }
 
-// 牌飞向槽位（界面时间驱动，__step 时也会动）
-interface Flyer { el: HTMLDivElement; x0: number; y0: number; x1: number; y1: number; t: number; w: number; h: number }
-const flyers: Flyer[] = [];
-function launchFlyer(from: HTMLElement, tile: Tile, slot: number) {
-  const r = from.getBoundingClientRect();
-  const el = document.createElement('div');
-  el.className = 'tile front';
-  styleTile(el, tile);
-  el.style.width = `${r.width}px`;
-  el.style.height = `${r.height}px`;
-  flyEl.appendChild(el);
-  const to = slotScreenPos(slot);
-  const f: Flyer = { el, x0: r.left, y0: r.top, x1: to.x - r.width / 2, y1: to.y - r.height / 2, t: 0, w: r.width, h: r.height };
-  flyers.push(f);
-  moveFlyer(f);
-}
-function moveFlyer(f: Flyer) {
-  const u = Math.min(1, f.t / FLY_TIME);
-  const e = 1 - (1 - u) * (1 - u);
-  const x = f.x0 + (f.x1 - f.x0) * e;
-  const y = f.y0 + (f.y1 - f.y0) * e - Math.sin(u * Math.PI) * 50;
-  const s = 1 - 0.55 * e;
-  f.el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) scale(${s.toFixed(3)})`;
-}
-function updateFlyers(dt: number) {
-  for (let k = flyers.length - 1; k >= 0; k--) {
-    const f = flyers[k];
-    f.t += dt;
-    moveFlyer(f);
-    if (f.t >= FLY_TIME) { f.el.remove(); flyers.splice(k, 1); }
-  }
-}
-function clearFlyers() { for (const f of flyers) f.el.remove(); flyers.length = 0; }
-
 function tapColumn(c: number) {
   if (!game || endShown) return false;
   const front = colFront[c];
@@ -268,14 +440,30 @@ function tapColumn(c: number) {
     return false;
   }
   // 逻辑瞬间算完（和求解器完全一致），机器人再按顺序把这些拆除演出来。绑定牌两张一起走
+  syncPieces(); // 刚空出来的槽位先让旧牌弹走
+  const together = !!game.level.linkHold;
   const placed = game.pickAll(c);
+  const taken = placed.map((p, k) => ({ ...p, el: tileEls[p.col]?.[k - placed.findIndex((o) => o.col === p.col)] }));
+  const removed = new Map<number, number>();
   try {
-    for (const p of placed) {
-      const slot = crew.bindSlot(p.slot, p.tile.color, FLY_TIME);
-      const from = colFront[p.col];
-      if (from) launchFlyer(from, p.tile, slot);
+    crew.release(placed.map((p) => p.slot));
+    const { seats, moved } = crew.seat(placed.length, together);
+    if (moved) {
+      const at = moved.map((v) => pieceAt(v));
+      at.forEach((p, v) => { if (p && p.v !== v) movePiece(p, v); });
     }
+    taken.forEach((p, k) => {
+      crew.bindSlot(p.slot, seats[k], p.tile.color, FLY_TIME);
+      shown[p.col].shift();
+      removed.set(p.col, (removed.get(p.col) ?? 0) + 1);
+      const r = p.el?.getBoundingClientRect();
+      const from = r && p.el ? { box: { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }, font: parseFloat(getComputedStyle(p.el).fontSize), delay: k * 0.04 } : null;
+      addPiece(p.tile.color, p.tile.count, seats[k], -1, from);
+    });
+    if (together && seats.length > 1) crew.linkSlots(seats);
     crew.enqueue(game.settleClaims());
+    syncPieces();
+    updatePieces(0);
   } catch (err) {
     // 引擎和画面对不上了：退回点之前（pickAll 已经存了快照），按引擎状态重建，不留半截状态
     reportError(err);
@@ -283,7 +471,8 @@ function tapColumn(c: number) {
     rebuild();
     return false;
   }
-  renderTray(placed.map((p) => p.col));
+  for (const [col, n] of removed) slideCol(col, 0, n);
+  renderTray([...removed.keys()]);
   updateUndo();
   return true;
 }
@@ -394,9 +583,13 @@ function checkStatus() {
     if (game.canUndo()) acts.push({ label: 'Undo', primary: true, run: () => doUndo() });
     acts.push({ label: 'Restart', primary: !game.canUndo(), run: () => doRestart() });
     const free = game.slots().filter((slot) => slot === null).length;
-    const pairWaiting = free === 1 && game.columns().some((_, col) => game?.pickGroup(col)?.length === 2);
+    const need = Math.min(...game.columns().map((_, col) => game!.pickGroup(col)?.length ?? Infinity));
+    const pairWaiting = free > 0 && Number.isFinite(need) && need > free;
+    const locked = free > 0 && game.columns().some((col) => col[0]?.lock !== undefined);
     if (pairWaiting) {
-      showOverlay('Linked tiles need two slots', 'One slot is free. Undo a move to leave two slots open for the pair.', acts);
+      showOverlay(`Linked tiles need ${need} slots`, `Only ${free} free. Undo a move to leave room for the whole group.`, acts);
+    } else if (locked) {
+      showOverlay('Locked in', 'The remaining tiles are behind a lock, and no robot can reach its key.', acts);
     } else {
       showOverlay(free === 0 ? 'Slots are full' : 'No moves left', "The robots can't reach any more blocks with these tiles.", acts);
     }
@@ -406,12 +599,17 @@ function checkStatus() {
 // ---------------------------------------------------------------- 关卡流程
 function rebuild() {
   if (!game) return;
-  clearFlyers();
+  clearPieces();
+  slides.clear();
   stage.syncCubes((i) => game!.cell(i));
   crew.reset(game);
-  resetSlotCache();
-  refreshSlots();
+  shown = game.columns().map((col) => col.slice());
+  stage.syncProps((k) => game!.crateLeft(k) > 0, (k) => game!.keyWaiting(k));
+  buildCrateTags();
   renderTray();
+  placeTags();
+  syncPieces();
+  updatePieces(0);
   updateLeft();
   updateUndo();
   hideOverlay();
@@ -445,9 +643,34 @@ function loadLevel(n: number) {
   progress.maxUnlocked = Math.max(progress.maxUnlocked, n);
   saveProgress();
   $('levelName').textContent = `Level ${n}`;
-  stage.setLevel(level.w, level.h, level.palette, level.slots || 5);
-  placeTags();
+  showHints(level);
+  clearCrateTags(); // 上一关的；rebuild 里按新关卡重建
+  stage.setLevel(level.w, level.h, level.palette, level.slots || 5, level.crates, level.keys);
   rebuild();
+}
+
+// 第一次遇到新机关时，在画板上方提示一句怎么用；点一下关掉，之后不再出现
+const HINT_KEY = 'pixelbot.hints';
+const HINTS: { id: string; text: string; has: (l: LevelData) => boolean }[] = [
+  { id: 'key', text: '🔑 Clear the blocks next to a key to open the lock of the same color.', has: (l) => !!l.keys?.length },
+  { id: 'crate', text: '📦 A crate opens after robots carry away that many blocks of its color.', has: (l) => !!l.crates?.length },
+  { id: 'link', text: '🔗 Linked tiles go in together, and leave only when all of them are done.', has: (l) => !!l.linkHold },
+];
+const hintEl = $('hint');
+function showHints(level: LevelData) {
+  let seen: string[] = [];
+  try { seen = JSON.parse(localStorage.getItem(HINT_KEY) || '[]'); } catch { /* 没存过 */ }
+  const fresh = HINTS.filter((h) => h.has(level) && !seen.includes(h.id));
+  hintEl.hidden = !fresh.length;
+  hintEl.replaceChildren(...fresh.map((h) => { const p = document.createElement('p'); p.textContent = h.text; return p; }));
+  const ok = document.createElement('button');
+  ok.className = 'btn';
+  ok.textContent = 'Got it';
+  onTap(ok, () => {
+    hintEl.hidden = true;
+    try { localStorage.setItem(HINT_KEY, JSON.stringify([...seen, ...fresh.map((h) => h.id)])); } catch { /* 隐私模式 */ }
+  });
+  hintEl.append(ok);
 }
 
 async function loadLevels(): Promise<void> {
@@ -472,12 +695,14 @@ function step(dt: number) {
   clock += dt;
   if (game) {
     crew.update(dt);
-    refreshSlots();
+    stage.update(dt);
+    syncPieces();
     refreshPickable();
     updateUndo();
     checkStatus();
   }
-  updateFlyers(dt);
+  updatePieces(dt);
+  updateTray(dt);
 }
 function draw() {
   crew.writeInstances();
@@ -544,7 +769,7 @@ function resize() {
   const r = stageEl.getBoundingClientRect();
   stage.resize(r.width, r.height);
   placeTags();
-  placeLinkBars();
+  measureTray();
 }
 new ResizeObserver(resize).observe(stageEl);
 
