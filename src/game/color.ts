@@ -46,8 +46,8 @@ export function vividPalette(palette: string[]): string[] {
   return palette;
 }
 
-/** 牌的侧面：同一个色相，更深更浓 */
-export function deep(hex: string, by = 0.74): string {
-  const [h, s, l] = toHsl(hex);
-  return toHex(h, Math.min(1, s * 1.05), l * by);
+/** 牌的侧面：和牌面是同一种颜色，只暗一点（三个通道一起压暗，色相不变、不会变艳），看着仍是一整块 */
+export function deep(hex: string, by = 0.87): string {
+  const n = parseInt(hex.slice(1), 16), rgb = [n >> 16, (n >> 8) & 255, n & 255], max = Math.max(...rgb);
+  return `#${rgb.map((v) => Math.round(Math.max(0, max - (max - v) * 1.06) * by).toString(16).padStart(2, '0')).join('')}`;
 }

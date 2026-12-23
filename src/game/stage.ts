@@ -6,7 +6,9 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Crate, Key } from '../core/types.ts';
 
 export const MAX_BOTS = 256;
-export const BOT_SCALE = 1.25;
+export const BOT_SCALE = 1.55;
+const TILT = 66; // 镜头俯角（90 = 正上方）
+const BLOCK_H = 0.62; // 方块高度
 const BG = '#fbdcae'; // 和 game.html 的 --bg 一样
 const POP_TIME = 0.45; // 木箱打开 / 钥匙被拿走的动画时长
 
@@ -16,7 +18,7 @@ interface Prop { obj: THREE.Group; x: number; z: number; gone: number } // gone�
 export class Stage {
   readonly renderer: THREE.WebGLRenderer;
   readonly scene = new THREE.Scene();
-  readonly camera = new THREE.PerspectiveCamera(32, 1, 1, 500);
+  readonly camera = new THREE.PerspectiveCamera(16, 1, 10, 900) /* 视角窄 = 近大远小很弱，方块看起来是正的 */;
 
   w = 1;
   h = 1;
@@ -34,8 +36,8 @@ export class Stage {
   private crates: Prop[] = [];
   private keys: Prop[] = [];
   private clock = 0;
-  private frame: THREE.Mesh | null = null;
-  private edge: THREE.Mesh | null = null;
+  private shadeMesh: THREE.InstancedMesh | null = null; // 方块落在底板上的影子
+  private frame: THREE.Group | null = null;
   private hole: THREE.Group;
   private palette: THREE.Color[] = [];
   private keyCells = new Set<number>();
@@ -140,10 +142,15 @@ export class Stage {
     if (sizeChanged) {
       // 换尺寸：旧网格的几何体 / 材质都要释放，否则每换一关显存就漏一点（iPad 上久玩会被系统回收 WebGL）
       if (this.cubeMesh) { this.scene.remove(this.cubeMesh); disposeMesh(this.cubeMesh); }
-      const cubeGeo = new RoundedBoxGeometry(0.99, 0.42, 0.99, 2, 0.1);
+      const cubeGeo = new RoundedBoxGeometry(0.97, BLOCK_H, 0.97, 2, 0.13);
       this.cubeMesh = new THREE.InstancedMesh(cubeGeo, glossy(1), w * h);
       this.cubeMesh.frustumCulled = false;
       this.scene.add(this.cubeMesh);
+      if (this.shadeMesh) { this.scene.remove(this.shadeMesh); disposeMesh(this.shadeMesh); }
+      this.shadeMesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2),
+        new THREE.MeshBasicMaterial({ color: '#8a5a34', transparent: true, opacity: 0.3, depthWrite: false }), w * h);
+      this.shadeMesh.frustumCulled = false;
+      this.scene.add(this.shadeMesh);
       // 墙：比方块高一截的灰色石块，一眼能看出"拆不掉"
       if (this.wallMesh) { this.scene.remove(this.wallMesh); disposeMesh(this.wallMesh); }
       const wallGeo = new RoundedBoxGeometry(1, 0.72, 1, 1, 0.05);
@@ -151,15 +158,10 @@ export class Stage {
       this.wallMesh.frustumCulled = false;
       this.scene.add(this.wallMesh);
 
-      if (this.frame) { this.scene.remove(this.frame); disposeMesh(this.frame); }
-      this.frame = new THREE.Mesh(new RoundedBoxGeometry(w + 1.6, 0.2, h + 1.6, 2, 0.4), new THREE.MeshLambertMaterial({ color: '#fbefdc' }));
-      this.frame.position.set(0, -0.1, -h / 2);
+      if (this.frame) { this.scene.remove(this.frame); this.frame.traverse((o) => { if (o instanceof THREE.Mesh) disposeMesh(o); }); }
+      this.frame = trayModel(w, h);
+      this.frame.position.set(0, 0, -h / 2);
       this.scene.add(this.frame);
-      // 底边入口：一条浅色的门槛
-      if (this.edge) { this.scene.remove(this.edge); disposeMesh(this.edge); }
-      this.edge = new THREE.Mesh(new THREE.BoxGeometry(w + 0.4, 0.06, 0.18), new THREE.MeshLambertMaterial({ color: '#e7c69a' }));
-      this.edge.position.set(0, 0.02, 0.62);
-      this.scene.add(this.edge);
     }
 
     for (const p of [...this.crates, ...this.keys]) { this.scene.remove(p.obj); p.obj.traverse((o) => { if (o instanceof THREE.Mesh) disposeMesh(o); }); }
@@ -183,7 +185,7 @@ export class Stage {
 
   /** 按引擎状态重画整个画板（换关、撤销、重来时） */
   syncCubes(cell: (i: number) => number) {
-    const mesh = this.cubeMesh!, walls = this.wallMesh!;
+    const mesh = this.cubeMesh!, walls = this.wallMesh!, shade = this.shadeMesh!;
     const { w, h, m4 } = this;
     const stone = this.stone;
     for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) {
@@ -196,15 +198,17 @@ export class Stage {
         const k = ((c * 73856093) ^ (r * 19349663)) >>> 0;
         walls.setColorAt(i, stone.setRGB(0.42, 0.45, 0.5).multiplyScalar(0.9 + (k % 7) * 0.035));
       } else walls.setMatrixAt(i, Stage.zeroM4);
-      if (v < 0) mesh.setMatrixAt(i, Stage.zeroM4);
+      if (v < 0) { mesh.setMatrixAt(i, Stage.zeroM4); shade.setMatrixAt(i, Stage.zeroM4); }
       else {
-        m4.makeTranslation(this.wx(c), 0.21, this.wz(r));
+        m4.makeTranslation(this.wx(c), BLOCK_H / 2, this.wz(r));
         mesh.setMatrixAt(i, m4);
+        shade.setMatrixAt(i, m4.makeTranslation(this.wx(c) + 0.14, 0.02, this.wz(r) + 0.26));
         mesh.setColorAt(i, this.palette[v]);
       }
     }
     mesh.instanceMatrix.needsUpdate = true;
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    shade.instanceMatrix.needsUpdate = true;
     walls.instanceMatrix.needsUpdate = true;
     if (walls.instanceColor) walls.instanceColor.needsUpdate = true;
   }
@@ -248,6 +252,8 @@ export class Stage {
     const mesh = this.cubeMesh!;
     mesh.setMatrixAt(i, Stage.zeroM4);
     mesh.instanceMatrix.needsUpdate = true;
+    this.shadeMesh!.setMatrixAt(i, Stage.zeroM4);
+    this.shadeMesh!.instanceMatrix.needsUpdate = true;
   }
 
   resize(width: number, height: number) {
@@ -261,9 +267,9 @@ export class Stage {
   fit() {
     const cam = this.camera;
     cam.aspect = this.viewW / this.viewH;
-    const tilt = THREE.MathUtils.degToRad(60);
-    const zMin = -this.h - 2.2, zMax = this.holeZ + 2.2;
-    const halfW = this.w / 2 + 1.65;
+    const tilt = THREE.MathUtils.degToRad(TILT);
+    const zMin = -this.h - RIM - 0.2, zMax = this.holeZ + 2.2;
+    const halfW = this.w / 2 + RIM + 0.1;
     const pts = [
       [-halfW, 0.45, zMin], [halfW, 0.45, zMin], [-halfW, 0.45, 0.8], [halfW, 0.45, 0.8],
       [-halfW, 0, zMax], [halfW, 0, zMax],
@@ -314,6 +320,25 @@ export class Stage {
   }
 
   render() { this.renderer.render(this.scene, this.camera); }
+}
+
+const RIM = 2.1; // 画板四周露出的底板 + 木边有多宽（机器人在这上面绕着走）
+/** 底板：奶油色圆角托盘 + 一圈木色边，平铺在地上，机器人直接走过去 */
+function trayModel(w: number, h: number): THREE.Group {
+  const g = new THREE.Group();
+  const plate = (grow: number, radius: number, y: number, z: number, color: string) => {
+    const W = w / 2 + grow, H = h / 2 + grow, s = new THREE.Shape();
+    s.moveTo(-W + radius, -H).lineTo(W - radius, -H).quadraticCurveTo(W, -H, W, -H + radius).lineTo(W, H - radius).quadraticCurveTo(W, H, W - radius, H)
+      .lineTo(-W + radius, H).quadraticCurveTo(-W, H, -W, H - radius).lineTo(-W, -H + radius).quadraticCurveTo(-W, -H, -W + radius, -H);
+    const m = new THREE.Mesh(new THREE.ShapeGeometry(s, 8).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color }));
+    m.position.set(0, y, z);
+    g.add(m);
+  };
+  plate(RIM, 2.2, -0.016, 0.45, '#dba973'); // 下沿的厚边
+  plate(RIM, 2.2, -0.012, 0, '#efc998');
+  plate(RIM - 0.75, 1.5, -0.008, -0.12, '#dcb07c'); // 内沿的阴影
+  plate(RIM - 0.85, 1.4, -0.004, 0, '#fbeedd');
+  return g;
 }
 
 /** 木箱：棕色箱盖 + 一圈要的颜色的边 + 十字条，正好盖住那块格子 */

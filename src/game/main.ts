@@ -263,7 +263,7 @@ function styleTile(el: HTMLElement, t: Tile) {
   const hex = game!.palette[t.color];
   el.style.setProperty('--c', hex);
   el.style.setProperty('--d', deep(hex));
-  el.style.setProperty('--dd', deep(hex, 0.62));
+  el.style.setProperty('--dd', deep(hex, 0.78));
   const num = document.createElement('span');
   num.className = 'num';
   num.textContent = String(t.count);

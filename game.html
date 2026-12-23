@@ -56,7 +56,7 @@
     .tile { position: relative; border-radius: 26%/28%; display: flex; align-items: center; justify-content: center;
       width: min(var(--t), 100%); height: calc(var(--t) * .94); font-size: calc(var(--t) * .42); font-weight: 800;
       --c: #d9ccb8; --d: #b5a58c; --dd: #9c8c73; background: var(--c);
-      --side: inset 0 -.05em .04em var(--dd), inset 0 -.3em 0 var(--d); /* 面是平的，没有反光，只有下面一截厚边 */
+      --side: inset 0 -.05em .05em var(--dd), inset 0 -.26em .05em var(--d); /* 面是平的，没有反光，只有下面一截同色、稍暗的厚边 */
       box-shadow: var(--side), 0 3px 0 rgba(74, 47, 27, .22); }
     .tile .num { position: relative; top: -.1em; z-index: 3; color: #fff; letter-spacing: .01em; --o: #3d2a1c;
       text-shadow: .07em 0 var(--o), -.07em 0 var(--o), 0 .07em var(--o), 0 -.07em var(--o), .05em .05em var(--o), -.05em .05em var(--o),
@@ -70,7 +70,7 @@
     .tile.front.press { transform: translateY(3px) scale(.97); }
     .tile.shake { animation: shake .3s; }
     /* 锁：不是牌，挡住后面的牌，拿到同色钥匙才消失 */
-    .tile.lock { background: rgba(74, 47, 27, .1); box-shadow: inset 0 0 0 2px rgba(74, 47, 27, .14); }
+    .tile.lock, .tile.front.lock { background: rgba(74, 47, 27, .1); box-shadow: inset 0 0 0 2px rgba(74, 47, 27, .14); }
     .tile.lock svg { height: 74%; filter: drop-shadow(0 3px 0 rgba(74, 47, 27, .35)); }
     /* 隐藏牌：问号，排到最前面时翻开 */
     .tile.mystery { background: repeating-linear-gradient(135deg, #d9ccb8 0 7px, #cdbfa9 7px 14px); }
